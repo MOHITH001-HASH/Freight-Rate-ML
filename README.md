@@ -1,0 +1,46 @@
+﻿# Freight Rate Prediction Challenge
+
+End-to-end machine learning pipeline for forecasting freight load rates (`posted_rate`) across 12,000 future validation loads (`2025-11-01` to `2025-12-31`) and the fixed December 2025 Lexington-to-Fort Wayne benchmark.
+
+## Key Data-Quality Findings & Modeling Solutions
+
+1. **Regime-Switching Leakage Trap (`quote_signal`)**: `quote_signal` correlates with rate/mile at $r = +0.996$ in Jan/Feb/Mar/Jun/Sep, $r = -0.993$ in Apr/May/Jul/Oct, and $r \approx 0.00$ (i.i.d. noise around $2.05 \pm 0.22$) in August and throughout `validation.csv` (Nov-Dec), while being absent from `december_chart_inputs.csv`. We exclude `quote_signal` completely.
+2. **Negative Weight Sign-Flips & Missingness**: 292 training and 145 validation loads have negative weights (`-47,500` to `-5,000` lb) whose rates scale with `abs(weight)`. We repair signs with `abs(weight)`, add a missingness flag, and impute missing values with the training median (`31,496` lb).
+3. **Missing `market_index` & Row Noise**: Missing `market_index` values (374 train, 249 validation) are imputed using the same-day `daily_mi` mean, which also serves as a denoised macro market feature.
+4. **Target Label Outliers (1.41%)**: 677 training loads (`0.16x-0.65x` or `1.65x-5.42x` equipment-distance medians) are uncorrelated with any feature and are filtered from training.
+5. **Unseen Cities & Temporal Extrapolation**: `validation.csv` introduces 8 cities absent from `train_test.csv`. We model rate-per-mile (`posted_rate / distance`) via an alternating **Hybrid Temporal Decomposition**:
+   - **Linear/Ridge Temporal Basis**: continuous drift (`t_year`), annual harmonics, `daily_mi`, `mi_row_diff`, day-of-week harmonics, and a quarter-end surge ramp (last 16 days of Mar/Jun/Sep/Dec).
+   - **Non-Linear Ensemble on Extrapolation-Safe Spatial/Load Features**: **LightGBM (35%) + CatBoost (35%) + XGBoost (20%) + MLP (10%)**, averaged across 2 random seeds.
+
+## Validation Results
+
+| Model | Fold 1 (Jul-Aug) Clean RMSE | Fold 2 (Aug-Sep) Clean RMSE | Fold 3 (Sep-Oct) Clean RMSE | Fold 3 Clean MAE | Fold 3 Clean R2 | Unseen-City Clean RMSE |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline LGBM (Raw, No Time Decomp.) | $149.22 | $161.29 | $163.49 | $113.15 | 0.98587 | N/A |
+| Hybrid Ridge + MLP | $71.44 | $49.58 | $50.43 | $34.97 | 0.99866 | $54.62 |
+| Hybrid Ridge + XGBoost | $89.53 | $45.33 | $45.69 | $31.65 | 0.99890 | $55.26 |
+| Hybrid Ridge + LightGBM | $94.81 | $45.26 | $45.22 | $31.22 | 0.99892 | $55.33 |
+| Hybrid Ridge + CatBoost | $85.96 | $44.21 | $45.44 | $31.50 | 0.99891 | $53.58 |
+| **Hybrid Ensemble (35/35/20/10)** | **$87.72** | **$44.41** | **$45.14** | **$31.24** | **0.99892** | **$53.63** |
+
+## Project Structure
+
+- `data/`: `train_test.csv`, `validation.csv`, `validation_predictions_template.csv`, `december_chart_inputs.csv`
+- `src/features.py`: Data cleaning (`quote_signal` removal, `abs(weight)`, `daily_mi`) and extrapolation-safe geospatial/temporal feature engineering
+- `src/validate.py`: 3-fold expanding-window temporal CV, 8-city unseen-city Group split, and diagnostic plots
+- `src/train_and_predict.py`: Trains the 8-model hybrid ensemble and writes `validation_predictions.csv` & `data/december_chart_inputs.csv`
+- `src/generate_report.py`: Generates `reports/Freight_Rate_ML_Report.pdf` and `reports/Freight_Rate_ML_Report.docx`
+- `score.py`: Official validation and December chart script (`scorer_results/candidate_december.png`)
+
+## How to Run
+
+```bash
+python -m venv .venv
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
+
+python src/validate.py
+python src/train_and_predict.py
+python score.py --predictions validation_predictions.csv --december-predictions data/december_chart_inputs.csv
+python src/generate_report.py
+```
