@@ -1,5 +1,8 @@
-﻿.venv/
+.venv/
 __pycache__/
 *.pyc
 catboost_info/
+frontend/node_modules/
+models/
+app_data/
 .DS_Store

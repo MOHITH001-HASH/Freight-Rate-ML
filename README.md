@@ -1,6 +1,6 @@
-﻿# Freight Rate Prediction Challenge
+# Freight Rate Prediction Challenge & Full-Stack ML Platform
 
-End-to-end machine learning pipeline for forecasting freight load rates (`posted_rate`) across 12,000 future validation loads (`2025-11-01` to `2025-12-31`) and the fixed December 2025 Lexington-to-Fort Wayne benchmark.
+End-to-end freight load rate (`posted_rate`) prediction pipeline and full-stack web application (**FastAPI + React + SQLite**) built on `train_test.csv` (48,000 Jan-Oct 2025 loads), `validation.csv` (12,000 Nov-Dec 2025 loads), and `december_chart_inputs.csv`.
 
 ## Key Data-Quality Findings & Modeling Solutions
 
@@ -26,14 +26,16 @@ End-to-end machine learning pipeline for forecasting freight load rates (`posted
 ## Project Structure
 
 - `data/`: `train_test.csv`, `validation.csv`, `validation_predictions_template.csv`, `december_chart_inputs.csv`
-- `src/features.py`: Data cleaning (`quote_signal` removal, `abs(weight)`, `daily_mi`) and extrapolation-safe geospatial/temporal feature engineering
-- `src/validate.py`: 3-fold expanding-window temporal CV, 8-city unseen-city Group split, and diagnostic plots
-- `src/train_and_predict.py`: Trains the 8-model hybrid ensemble and writes `validation_predictions.csv` & `data/december_chart_inputs.csv`
-- `src/generate_report.py`: Generates `reports/Freight_Rate_ML_Report.pdf` and `reports/Freight_Rate_ML_Report.docx`
+- `src/`: `features.py`, `validate.py`, `model_service.py`, `train_and_predict.py`, `generate_report.py`
+- `backend/`: FastAPI application (`main.py`) & SQLite persistence (`db.py`)
+- `frontend/`: React + Vite + Recharts interactive dashboard (built into `frontend/dist/`)
+- `models/`: Persisted `ensemble_bundle.joblib` artifact (created on training)
+- `app_data/`: Local SQLite database (`freight.db`) storing training runs and quote history
 - `score.py`: Official validation and December chart script (`scorer_results/candidate_december.png`)
 
 ## How to Run
 
+### 1. Setup & Train Model Bundle
 ```bash
 python -m venv .venv
 .venv\Scripts\activate
@@ -43,4 +45,13 @@ python src/validate.py
 python src/train_and_predict.py
 python score.py --predictions validation_predictions.csv --december-predictions data/december_chart_inputs.csv
 python src/generate_report.py
+```
+
+### 2. Launch Full-Stack Web Application
+```bash
+# Build frontend (already pre-built in frontend/dist)
+cd frontend && npm install && npm run build && cd ..
+
+# Start unified FastAPI + React app at http://127.0.0.1:8000
+uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
