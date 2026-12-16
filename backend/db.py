@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import sqlite3
@@ -53,6 +53,27 @@ def init_db() -> None:
                 rate_per_mile REAL NOT NULL,
                 run_id TEXT,
                 breakdown_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS drift_audits (
+                audit_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                filename TEXT NOT NULL,
+                model_run_id TEXT,
+                n_rows INTEGER NOT NULL,
+                clean_rmse REAL,
+                clean_mae REAL,
+                clean_bias REAL,
+                audit_json TEXT NOT NULL,
+                expert_name TEXT,
+                reason_tags_json TEXT,
+                expert_notes TEXT,
+                recommended_window_months INTEGER,
+                retrain_run_id TEXT,
+                retrain_summary_json TEXT
             )
             """
         )
@@ -151,3 +172,106 @@ def delete_prediction_log(pred_id: int) -> bool:
         cur = conn.execute("DELETE FROM prediction_history WHERE id = ?", (pred_id,))
         conn.commit()
         return cur.rowcount > 0
+
+
+def save_drift_audit(
+    audit_id: str,
+    created_at: str,
+    filename: str,
+    model_run_id: str | None,
+    audit_payload: dict[str, Any],
+) -> None:
+    ov = audit_payload["overall"]
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO drift_audits (
+                audit_id, created_at, filename, model_run_id,
+                n_rows, clean_rmse, clean_mae, clean_bias, audit_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                audit_id,
+                created_at,
+                filename,
+                model_run_id,
+                int(ov["n_rows"]),
+                ov.get("clean_rmse"),
+                ov.get("clean_mae"),
+                ov.get("clean_bias"),
+                json.dumps(audit_payload),
+            ),
+        )
+        conn.commit()
+
+
+def update_audit_expert_report(
+    audit_id: str,
+    expert_name: str,
+    reason_tags: list[str],
+    expert_notes: str,
+    recommended_window_months: int,
+) -> bool:
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE drift_audits
+            SET expert_name = ?, reason_tags_json = ?, expert_notes = ?, recommended_window_months = ?
+            WHERE audit_id = ?
+            """,
+            (
+                expert_name,
+                json.dumps(reason_tags),
+                expert_notes,
+                int(recommended_window_months),
+                audit_id,
+            ),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+
+
+def update_audit_retrain_result(
+    audit_id: str,
+    retrain_run_id: str,
+    retrain_summary: dict[str, Any],
+) -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            UPDATE drift_audits
+            SET retrain_run_id = ?, retrain_summary_json = ?
+            WHERE audit_id = ?
+            """,
+            (retrain_run_id, json.dumps(retrain_summary), audit_id),
+        )
+        conn.commit()
+
+
+def get_drift_audit(audit_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM drift_audits WHERE audit_id = ?", (audit_id,)).fetchone()
+    if row is None:
+        return None
+    item = dict(row)
+    item["audit"] = json.loads(item.pop("audit_json"))
+    item["reason_tags"] = json.loads(item.pop("reason_tags_json") or "[]")
+    rs = item.pop("retrain_summary_json")
+    item["retrain_summary"] = json.loads(rs) if rs else None
+    return item
+
+
+def list_drift_audits(limit: int = 20) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT * FROM drift_audits ORDER BY created_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    out = []
+    for row in rows:
+        item = dict(row)
+        item["audit"] = json.loads(item.pop("audit_json"))
+        item["reason_tags"] = json.loads(item.pop("reason_tags_json") or "[]")
+        rs = item.pop("retrain_summary_json")
+        item["retrain_summary"] = json.loads(rs) if rs else None
+        out.append(item)
+    return out

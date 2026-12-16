@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
 import warnings
@@ -63,6 +63,22 @@ def fit_hybrid_model(
     pred_time = time_pipe.predict(Xt)
 
     def make_base():
+        if model_type == "lgb_eco":
+            return lgb.LGBMRegressor(
+                n_estimators=450,
+                learning_rate=0.045,
+                num_leaves=31,
+                max_bin=127,
+                min_child_samples=30,
+                subsample=0.85,
+                subsample_freq=1,
+                colsample_bytree=0.85,
+                reg_alpha=0.5,
+                reg_lambda=2.0,
+                random_state=seed,
+                n_jobs=1,
+                verbose=-1,
+            )
         if model_type == "lgb":
             return lgb.LGBMRegressor(
                 n_estimators=800,

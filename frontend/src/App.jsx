@@ -1,12 +1,14 @@
 import React, { useEffect, useState } from 'react'
-import { BarChart3, Calculator, Cpu, FileSpreadsheet, Truck } from 'lucide-react'
+import { BarChart3, Calculator, Cpu, FileSpreadsheet, RefreshCw, Truck } from 'lucide-react'
 import QuoteWorkbench from './components/QuoteWorkbench.jsx'
 import TrainingLab from './components/TrainingLab.jsx'
+import ContinuousLearning from './components/ContinuousLearning.jsx'
 import DataQualityExplorer from './components/DataQualityExplorer.jsx'
 import BatchScorer from './components/BatchScorer.jsx'
 
 const TABS = [
   { id: 'quote', label: 'Rate Estimator', icon: Calculator },
+  { id: 'cl', label: 'Continuous Learning', icon: RefreshCw },
   { id: 'train', label: 'Model Training Lab', icon: Cpu },
   { id: 'eda', label: 'EDA & Validation', icon: BarChart3 },
   { id: 'batch', label: 'Batch & Scorer', icon: FileSpreadsheet },
@@ -44,7 +46,7 @@ export default function App() {
           </div>
           <div>
             <h1>Spotter Freight Rate Intelligence</h1>
-            <p>Hybrid Temporal-Harmonic Decomposition + LightGBM / CatBoost / XGBoost / MLP</p>
+            <p>Self-Updating ML Platform • Temporal-Harmonic Decomposition + Ensemble</p>
           </div>
         </div>
         <div className="status-pill">
@@ -74,6 +76,7 @@ export default function App() {
 
       <main className="main-content">
         {activeTab === 'quote' && <QuoteWorkbench meta={meta} />}
+        {activeTab === 'cl' && <ContinuousLearning onModelUpdated={refreshMeta} />}
         {activeTab === 'train' && <TrainingLab meta={meta} onModelUpdated={refreshMeta} />}
         {activeTab === 'eda' && <DataQualityExplorer />}
         {activeTab === 'batch' && <BatchScorer />}

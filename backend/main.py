@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import shutil
 import subprocess
 import sys
 import threading
@@ -13,7 +14,7 @@ import numpy as np
 import pandas as pd
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -21,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC_DIR = ROOT / "src"
 BACKEND_DIR = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
+APP_DATA_DIR = ROOT / "app_data"
 FRONTEND_DIST = ROOT / "frontend" / "dist"
 SCORER_DIR = ROOT / "scorer_results"
 
@@ -29,13 +31,27 @@ if str(SRC_DIR) not in sys.path:
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from continuous_learning import (
+    MASTER_CSV_PATH,
+    PREV_BUNDLE_PATH,
+    audit_actuals_dataframe,
+    ensure_master_dataset,
+    get_master_summary,
+    merge_and_slice_window,
+    retrain_with_sliding_window,
+)
 from db import (
     delete_prediction_log,
+    get_drift_audit,
     init_db,
+    list_drift_audits,
     list_prediction_history,
     list_training_runs,
+    save_drift_audit,
     save_prediction_log,
     save_training_run,
+    update_audit_expert_report,
+    update_audit_retrain_result,
 )
 from features import haversine_miles
 from model_service import (
@@ -47,7 +63,7 @@ from model_service import (
     train_and_save_bundle,
 )
 
-app = FastAPI(title="Freight Rate Intelligence API", version="1.0.0")
+app = FastAPI(title="Freight Rate Intelligence API", version="1.1.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -84,10 +100,31 @@ class RangeForecastRequest(BaseModel):
 
 
 class TrainRequest(BaseModel):
-    mode: str = Field(default="fast", pattern="^(fast|full)$")
+    mode: str = Field(default="eco", pattern="^(eco|fast|full)$")
     filter_outliers: bool = True
     holdout_start: str = "2025-09-01"
     weights: dict[str, float] | None = None
+
+
+class ExpertReportRequest(BaseModel):
+    audit_id: str
+    expert_name: str = Field(default="Pricing Operations")
+    reason_tags: list[str] = Field(default_factory=list)
+    expert_notes: str = ""
+    recommended_window_months: int = Field(default=10, ge=0, le=36)
+
+
+class WindowPreviewRequest(BaseModel):
+    audit_id: str
+    window_months: int = Field(default=10, ge=0, le=36)
+
+
+class CLRetrainRequest(BaseModel):
+    audit_id: str
+    window_months: int = Field(default=10, ge=0, le=36)
+    mode: str = Field(default="eco", pattern="^(eco|fast|full)$")
+    filter_outliers: bool = True
+    auto_promote: bool = True
 
 
 def _require_bundle() -> dict[str, Any]:
@@ -119,13 +156,13 @@ def on_startup() -> None:
             "job_id": job_id,
             "status": "queued",
             "progress": 0,
-            "message": "Auto-training initial fast bundle...",
+            "message": "Auto-training initial eco bundle...",
             "result": None,
             "error": None,
         }
         t = threading.Thread(
             target=_run_training_job,
-            args=(job_id, TrainRequest(mode="fast", filter_outliers=True)),
+            args=(job_id, TrainRequest(mode="eco", filter_outliers=True)),
             daemon=True,
         )
         t.start()
@@ -474,6 +511,222 @@ def get_eda_summary() -> dict[str, Any]:
     if _STATE.get("eda") is None:
         _STATE["eda"] = compute_eda_payload()
     return _STATE["eda"]
+
+
+@app.get("/api/cl/status")
+def cl_status() -> dict[str, Any]:
+    return {
+        "master_summary": get_master_summary(),
+        "can_rollback": PREV_BUNDLE_PATH.is_file(),
+        "audits": list_drift_audits(limit=15),
+    }
+
+
+@app.post("/api/cl/audit")
+async def cl_audit_upload(file: UploadFile | None = File(default=None), demo_sep_oct: bool = False) -> dict[str, Any]:
+    bundle = _require_bundle()
+    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    audit_id = "aud_" + str(uuid.uuid4())[:8]
+    pending_path = APP_DATA_DIR / f"pending_actuals_{audit_id}.csv"
+
+    if demo_sep_oct:
+        tr_df = pd.read_csv(DATA_DIR / "train_test.csv")
+        sub = tr_df[tr_df["date"] >= "2025-09-01"].copy()
+        sub.to_csv(pending_path, index=False)
+        filename = "demo_sep_oct_2025_actuals.csv"
+    else:
+        if file is None:
+            raise HTTPException(status_code=400, detail="Provide a labeled CSV file or set demo_sep_oct=true.")
+        raw_bytes = await file.read()
+        try:
+            sub = pd.read_csv(io.BytesIO(raw_bytes))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid CSV file: {exc}")
+        sub.to_csv(pending_path, index=False)
+        filename = file.filename or "uploaded_actuals.csv"
+
+    try:
+        audit_payload = audit_actuals_dataframe(bundle, sub)
+    except Exception as exc:
+        pending_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    created_at = datetime.now(timezone.utc).isoformat()
+    save_drift_audit(
+        audit_id=audit_id,
+        created_at=created_at,
+        filename=filename,
+        model_run_id=bundle["metadata"]["run_id"],
+        audit_payload=audit_payload,
+    )
+    return {
+        "audit_id": audit_id,
+        "filename": filename,
+        "created_at": created_at,
+        "audit": audit_payload,
+    }
+
+
+@app.post("/api/cl/window-preview")
+def cl_window_preview(req: WindowPreviewRequest) -> dict[str, Any]:
+    pending_path = APP_DATA_DIR / f"pending_actuals_{req.audit_id}.csv"
+    if not pending_path.is_file():
+        raise HTTPException(status_code=404, detail="Pending actuals CSV for this audit_id was not found.")
+    master_path = ensure_master_dataset()
+    master_df = pd.read_csv(master_path, usecols=["date", "load_id", "posted_rate"])
+    new_df = pd.read_csv(pending_path, usecols=lambda c: c in {"date", "load_id", "posted_rate"})
+    _, info = merge_and_slice_window(master_df, new_df, req.window_months)
+    return info
+
+
+@app.post("/api/cl/expert-report")
+def cl_save_expert_report(req: ExpertReportRequest) -> dict[str, Any]:
+    ok = update_audit_expert_report(
+        audit_id=req.audit_id,
+        expert_name=req.expert_name,
+        reason_tags=req.reason_tags,
+        expert_notes=req.expert_notes,
+        recommended_window_months=req.recommended_window_months,
+    )
+    if not ok:
+        raise HTTPException(status_code=404, detail="Audit ID not found.")
+    return {"saved": True, "audit_id": req.audit_id}
+
+
+def _run_cl_retrain_job(job_id: str, req: CLRetrainRequest, pending_path: Path) -> None:
+    def progress_cb(pct: int, msg: str) -> None:
+        with _STATE["lock"]:
+            _STATE["jobs"][job_id]["progress"] = pct
+            _STATE["jobs"][job_id]["message"] = msg
+
+    try:
+        with _STATE["lock"]:
+            _STATE["jobs"][job_id]["status"] = "running"
+        result = retrain_with_sliding_window(
+            pending_csv_path=pending_path,
+            window_months=req.window_months,
+            mode=req.mode,
+            filter_outliers=req.filter_outliers,
+            auto_promote=req.auto_promote,
+            progress_cb=progress_cb,
+        )
+        bundle = load_bundle()
+        meta = result["challenger_metadata"]
+        save_training_run(meta)
+        update_audit_retrain_result(req.audit_id, meta["run_id"], result)
+        with _STATE["lock"]:
+            _STATE["bundle"] = bundle
+            _STATE["jobs"][job_id]["status"] = "completed"
+            _STATE["jobs"][job_id]["progress"] = 100
+            _STATE["jobs"][job_id]["result"] = result
+    except Exception as exc:
+        with _STATE["lock"]:
+            _STATE["jobs"][job_id]["status"] = "failed"
+            _STATE["jobs"][job_id]["error"] = str(exc)
+
+
+@app.post("/api/cl/retrain")
+def cl_start_retrain(req: CLRetrainRequest) -> dict[str, str]:
+    pending_path = APP_DATA_DIR / f"pending_actuals_{req.audit_id}.csv"
+    if not pending_path.is_file():
+        raise HTTPException(status_code=404, detail="Pending actuals CSV not found for this audit_id.")
+
+    with _STATE["lock"]:
+        for jid, job in _STATE["jobs"].items():
+            if job.get("status") in {"queued", "running"}:
+                raise HTTPException(status_code=409, detail=f"Training job {jid} is already running.")
+        job_id = "cl_" + str(uuid.uuid4())[:6]
+        _STATE["jobs"][job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "progress": 0,
+            "message": "Queued sliding-window retraining...",
+            "result": None,
+            "error": None,
+        }
+
+    thread = threading.Thread(target=_run_cl_retrain_job, args=(job_id, req, pending_path), daemon=True)
+    thread.start()
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.post("/api/cl/rollback")
+def cl_rollback() -> dict[str, Any]:
+    if not PREV_BUNDLE_PATH.is_file():
+        raise HTTPException(status_code=404, detail="No previous bundle available for rollback.")
+    shutil.copy2(PREV_BUNDLE_PATH, BUNDLE_PATH)
+    bundle = load_bundle()
+    with _STATE["lock"]:
+        _STATE["bundle"] = bundle
+    return {"rolled_back": True, "active_run": bundle["metadata"]}
+
+
+@app.post("/api/cl/reset-master")
+def cl_reset_master() -> dict[str, Any]:
+    shutil.copy2(DATA_DIR / "train_test.csv", MASTER_CSV_PATH)
+    return {"reset": True, "master_summary": get_master_summary()}
+
+
+@app.get("/api/cl/report/{audit_id}")
+def cl_download_report(audit_id: str) -> PlainTextResponse:
+    rec = get_drift_audit(audit_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Audit record not found.")
+    ov = rec["audit"]["overall"]
+    lines = [
+        f"# Freight Rate Continuous Learning & Drift Post-Mortem ({audit_id})",
+        f"- Created At: {rec['created_at']}",
+        f"- Uploaded Actuals File: {rec['filename']}",
+        f"- Evaluated Champion Model: {rec['model_run_id']}",
+        "",
+        "## 1. Error Audit on Actuals",
+        f"- Rows Evaluated: {ov['n_rows']:,} (Inliers: {ov['n_inliers']:,}, Outliers: {ov['n_outliers']:,})",
+        f"- Clean RMSE: ${ov['clean_rmse']:.2f} | Clean MAE: ${ov['clean_mae']:.2f} | Clean R2: {ov['clean_r2']:.5f}",
+        f"- Clean Mean Bias (Actual - Predicted): ${ov['clean_bias']:+.2f}",
+        f"- All-Row RMSE: ${ov['all_rmse']:.2f}",
+        "",
+        "## 2. Automated Diagnostics",
+    ]
+    for d in rec["audit"]["diagnostics"]:
+        lines.append(f"- {d}")
+    lines += [
+        "",
+        "## 3. Domain Expert Diagnosis",
+        f"- Expert: {rec.get('expert_name') or 'Not provided'}",
+        f"- Reason Tags: {', '.join(rec.get('reason_tags') or ['None'])}",
+        f"- Recommended Window: {rec.get('recommended_window_months') or 'N/A'} months",
+        f"- Notes: {rec.get('expert_notes') or 'N/A'}",
+    ]
+    if rec.get("retrain_summary"):
+        rs = rec["retrain_summary"]
+        wi = rs["window_info"]
+        ch = rs["challenger_metadata"]
+        lines += [
+            "",
+            "## 4. Sliding-Window Retraining Result",
+            f"- Window Size: {wi['window_months']} months ({wi['date_range'][0]} to {wi['date_range'][1]})",
+            f"- Dropped Old Months: {', '.join(wi['dropped_months']) or 'None'} ({wi['rows_dropped']:,} rows trimmed)",
+            f"- Kept Months: {', '.join(wi['kept_months'])} ({wi['rows_kept']:,} rows)",
+            f"- New Challenger Run: {ch['run_id']} ({ch['mode'].upper()})",
+            f"- Champion Clean RMSE: ${rs['champion_metrics'].get('clean_rmse', 'N/A')}",
+            f"- Challenger Clean RMSE: ${ch['holdout_metrics'].get('clean_rmse', 'N/A')}",
+            f"- Promoted to Production: {rs['promoted']}",
+        ]
+    return PlainTextResponse(
+        "\n".join(lines),
+        headers={"Content-Disposition": f"attachment; filename=drift_report_{audit_id}.md"},
+    )
+
+
+@app.get("/api/cl/export-bundle")
+def cl_export_bundle() -> FileResponse:
+    if not BUNDLE_PATH.is_file():
+        raise HTTPException(status_code=404, detail="Model bundle not found.")
+    return FileResponse(
+        str(BUNDLE_PATH),
+        media_type="application/octet-stream",
+        filename="ensemble_bundle.joblib",
+    )
 
 
 if SCORER_DIR.is_dir():

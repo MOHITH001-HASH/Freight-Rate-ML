@@ -1,6 +1,7 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import json
+import gc
 import time
 import warnings
 from datetime import datetime, timezone
@@ -35,6 +36,7 @@ warnings.filterwarnings("ignore")
 
 DEFAULT_WEIGHTS = {"lgb": 0.35, "cat": 0.35, "xgb": 0.20, "mlp": 0.10}
 FAST_WEIGHTS = {"lgb": 0.38, "cat": 0.38, "xgb": 0.24}
+ECO_WEIGHTS = {"lgb_eco": 1.0}
 
 
 def _build_city_coords(train_raw: pd.DataFrame, val_raw: pd.DataFrame | None = None) -> tuple[dict[str, tuple[float, float]], set[str], set[str]]:
@@ -110,7 +112,11 @@ def train_and_save_bundle(
     weight_median = float(train_raw["weight"].abs().median())
     mi_median = float(train_raw["market_index"].median())
 
-    if mode == "fast":
+    if mode == "eco":
+        model_types = ["lgb_eco"]
+        seeds = [42]
+        weights = dict(custom_weights or ECO_WEIGHTS)
+    elif mode == "fast":
         model_types = ["lgb", "cat", "xgb"]
         seeds = [42]
         weights = dict(custom_weights or FAST_WEIGHTS)
@@ -181,9 +187,16 @@ def train_and_save_bundle(
     train_clean = clean_dataframe(train_raw, daily_mi_series, weight_median, mi_median)
     inlier_mask = get_inlier_mask(train_clean)
     train_fit = train_clean[inlier_mask].copy() if filter_outliers else train_clean.copy()
-    outliers_filtered = int(len(train_clean) - len(train_fit))
+    n_train_raw_count = int(len(train_raw))
+    n_train_fit_count = int(len(train_fit))
+    outliers_filtered = int(len(train_clean) - n_train_fit_count)
 
     X_tr_tree, X_tr_time = build_features(train_fit)
+    X_tr_tree = X_tr_tree.astype(np.float32)
+    X_tr_time = X_tr_time.astype(np.float32)
+    y_fit_rpm = train_fit["rpm"].values.astype(np.float32)
+    del train_raw, train_clean, train_fit
+    gc.collect()
     trained_models: dict[str, list[dict[str, Any]]] = {mt: [] for mt in model_types}
     total_fits = len(model_types) * len(seeds)
     fit_idx = 0
@@ -195,9 +208,9 @@ def train_and_save_bundle(
             fit_idx += 1
             pct = 60 + int(32 * fit_idx / total_fits)
             notify(pct, f"Training full {mt.upper()} (seed={seed}) [{fit_idx}/{total_fits}]...")
-            tp, bm = fit_hybrid_model(X_tr_tree, X_tr_time, train_fit["rpm"].values, mt, seed=seed)
+            tp, bm = fit_hybrid_model(X_tr_tree, X_tr_time, y_fit_rpm, mt, seed=seed)
             trained_models[mt].append({"seed": seed, "time_pipe": tp, "base_model": bm})
-            if mt == "lgb" and seed == seeds[0]:
+            if mt in ("lgb", "lgb_eco") and seed == seeds[0]:
                 scaler = tp.named_steps["standardscaler"]
                 ridge = tp.named_steps["ridge"]
                 time_coefs = {
@@ -220,8 +233,8 @@ def train_and_save_bundle(
         "model_types": model_types,
         "seeds": seeds,
         "weights": weights,
-        "n_train_raw": int(len(train_raw)),
-        "n_train_fit": int(len(train_fit)),
+        "n_train_raw": n_train_raw_count,
+        "n_train_fit": n_train_fit_count,
         "outliers_filtered": outliers_filtered,
         "weight_median": weight_median,
         "mi_median": mi_median,

@@ -3,7 +3,7 @@ import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxi
 import { Cpu, Play, RefreshCw } from 'lucide-react'
 
 export default function TrainingLab({ meta, onModelUpdated }) {
-  const [mode, setMode] = useState('fast')
+  const [mode, setMode] = useState('eco')
   const [filterOutliers, setFilterOutliers] = useState(true)
   const [holdoutStart, setHoldoutStart] = useState('2025-09-01')
 
@@ -95,6 +95,7 @@ export default function TrainingLab({ meta, onModelUpdated }) {
             <div className="form-group">
               <label>Training Mode</label>
               <select value={mode} onChange={(e) => setMode(e.target.value)}>
+                <option value="eco">Eco — Render Free Safe (&lt;512 MiB, ~15s)</option>
                 <option value="fast">Fast Ensemble (1 seed × LGB/CAT/XGB, ~2m)</option>
                 <option value="full">Full Production (2 seeds × LGB/CAT/XGB/MLP, ~4m)</option>
               </select>

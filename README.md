@@ -33,6 +33,13 @@ End-to-end freight load rate (`posted_rate`) prediction pipeline and full-stack 
 - `app_data/`: Local SQLite database (`freight.db`) storing training runs and quote history
 - `score.py`: Official validation and December chart script (`scorer_results/candidate_december.png`)
 
+
+## Continuous Learning & Self-Updating Pipeline
+
+- **Actuals Ingestion & Drift Audit (`POST /api/cl/audit`)**: Upload labeled actuals (`posted_rate` included) to evaluate the active Champion model before retraining—reporting clean/all RMSE, MAE, MAPE, bias, monthly/equipment/lane error breakdowns, and data-quality diagnostics (`quote_signal` trap, negative weights, outliers, unseen cities).
+- **Expert Diagnosis Capture (`POST /api/cl/expert-report`)**: Record domain expert cause tags and rationale in SQLite and export downloadable `.md` post-mortem reports (`GET /api/cl/report/{audit_id}`).
+- **Configurable Sliding-Window Retraining (`POST /api/cl/retrain`)**: Merges old + new actuals (deduplicated by `load_id`) and trims to the newest `6 / 10 / 12 / 18` months (e.g., dropping `Jan-Feb` when `Nov-Dec` arrives on a 10-month window).
+- **Render-Free-Safe `eco` Mode**: Single-threaded `float32` LightGBM + Ridge temporal decomposition (`~22s`, verified peak **347.2 MiB** inside a `--memory=512m` Docker container), plus Champion-vs-Challenger comparison, 1-click rollback (`POST /api/cl/rollback`), and bundle export (`GET /api/cl/export-bundle`).
 ## How to Run
 
 ### 1. Setup & Train Model Bundle
