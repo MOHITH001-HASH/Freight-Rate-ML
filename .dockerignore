@@ -1,0 +1,8 @@
+.git
+.venv
+__pycache__
+*.pyc
+frontend/node_modules
+app_data
+models/*.bak
+catboost_info

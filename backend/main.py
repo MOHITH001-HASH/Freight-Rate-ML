@@ -113,6 +113,22 @@ def on_startup() -> None:
         existing = list_training_runs(limit=1)
         if not existing:
             save_training_run(bundle["metadata"])
+    else:
+        job_id = "startup_" + str(uuid.uuid4())[:6]
+        _STATE["jobs"][job_id] = {
+            "job_id": job_id,
+            "status": "queued",
+            "progress": 0,
+            "message": "Auto-training initial fast bundle...",
+            "result": None,
+            "error": None,
+        }
+        t = threading.Thread(
+            target=_run_training_job,
+            args=(job_id, TrainRequest(mode="fast", filter_outliers=True)),
+            daemon=True,
+        )
+        t.start()
 
 
 @app.get("/api/health")

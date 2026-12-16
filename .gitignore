@@ -3,6 +3,6 @@ __pycache__/
 *.pyc
 catboost_info/
 frontend/node_modules/
-models/
+models/*.bak
 app_data/
 .DS_Store

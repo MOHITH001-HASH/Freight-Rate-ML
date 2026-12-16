@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: freight-rate-ml
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHONUNBUFFERED
+        value: "1"
