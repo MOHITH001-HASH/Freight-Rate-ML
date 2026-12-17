@@ -14,7 +14,9 @@ import {
   Download,
   FileText,
   History,
+  Paperclip,
   Play,
+  Plus,
   RotateCcw,
   Upload,
 } from 'lucide-react'
@@ -37,9 +39,15 @@ export default function ContinuousLearning({ onModelUpdated }) {
 
   const [expertName, setExpertName] = useState('Pricing Operations')
   const [reasonTags, setReasonTags] = useState([])
+  const [customReason, setCustomReason] = useState('')
   const [expertNotes, setExpertNotes] = useState('')
   const [expertSaved, setExpertSaved] = useState(false)
 
+  const [docFiles, setDocFiles] = useState([])
+  const [attachedDocs, setAttachedDocs] = useState([])
+  const [uploadingDocs, setUploadingDocs] = useState(false)
+
+  const [windowPreset, setWindowPreset] = useState('10')
   const [windowMonths, setWindowMonths] = useState(10)
   const [windowPreview, setWindowPreview] = useState(null)
   const [mode, setMode] = useState('eco')
@@ -66,7 +74,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
     fetch('/api/cl/window-preview', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ audit_id: currentAudit.audit_id, window_months: windowMonths }),
+      body: JSON.stringify({ audit_id: currentAudit.audit_id, window_months: Number(windowMonths) || 0 }),
     })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => setWindowPreview(d))
@@ -101,6 +109,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
     setNotice('')
     setAuditing(true)
     setExpertSaved(false)
+    setAttachedDocs([])
     try {
       let res
       if (demo) {
@@ -128,6 +137,40 @@ export default function ContinuousLearning({ onModelUpdated }) {
     )
   }
 
+  const addCustomReason = () => {
+    const clean = customReason.trim()
+    if (!clean) return
+    if (!reasonTags.includes(clean)) {
+      setReasonTags((prev) => [...prev, clean])
+    }
+    setCustomReason('')
+  }
+
+  const uploadSupportingDocs = async () => {
+    if (!currentAudit || docFiles.length === 0) return
+    setUploadingDocs(true)
+    setError('')
+    try {
+      const form = new FormData()
+      for (const f of docFiles) {
+        form.append('files', f)
+      }
+      const res = await fetch(`/api/cl/expert-docs/${currentAudit.audit_id}`, {
+        method: 'POST',
+        body: form,
+      })
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Document upload failed')
+      setAttachedDocs(data.supporting_docs || [])
+      setDocFiles([])
+      await loadStatus()
+    } catch (err) {
+      setError(err.message)
+    } finally {
+      setUploadingDocs(false)
+    }
+  }
+
   const saveExpertReport = async () => {
     if (!currentAudit) return
     setError('')
@@ -140,7 +183,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
           expert_name: expertName,
           reason_tags: reasonTags,
           expert_notes: expertNotes,
-          recommended_window_months: windowMonths,
+          recommended_window_months: Number(windowMonths) || 0,
         }),
       })
       if (!res.ok) throw new Error('Could not save expert diagnosis.')
@@ -161,7 +204,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           audit_id: currentAudit.audit_id,
-          window_months: windowMonths,
+          window_months: Number(windowMonths) || 0,
           mode,
           filter_outliers: filterOutliers,
           auto_promote: autoPromote,
@@ -201,6 +244,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
 
   const ms = statusData?.master_summary
   const auditObj = currentAudit?.audit
+  const customOnlyTags = reasonTags.filter((t) => !REASON_OPTIONS.includes(t))
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 18 }}>
@@ -210,7 +254,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
       <div className="card">
         <div className="card-title">
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <History size={18} /> Rolling Labeled Master Dataset & Model Governance
+            <History size={18} /> Rolling Labeled Master Dataset &amp; Model Governance
           </span>
           <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
             <a className="btn btn-secondary" href="/api/cl/export-bundle" style={{ textDecoration: 'none', padding: '7px 12px', fontSize: 12.5 }}>
@@ -248,10 +292,17 @@ export default function ContinuousLearning({ onModelUpdated }) {
           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
             <Upload size={18} /> Step 1: Upload Completed Period Actuals &amp; Run Drift Audit
           </span>
-          {currentAudit && <span className="badge badge-success">Audit: {currentAudit.audit_id}</span>}
+          {currentAudit && (
+            <div style={{ display: 'flex', gap: 6 }}>
+              <span className="badge badge-info">
+                Provided: {auditObj?.monthly?.length || 0} mo ({auditObj?.overall?.date_range?.[0]} → {auditObj?.overall?.date_range?.[1]})
+              </span>
+              <span className="badge badge-success">Audit: {currentAudit.audit_id}</span>
+            </div>
+          )}
         </h3>
         <p style={{ marginTop: 0, fontSize: 13, color: 'var(--muted)' }}>
-          Upload a CSV containing actual <code>posted_rate</code> values for completed months (e.g., Nov–Dec actuals or a new year batch).
+          Upload any labeled CSV containing actual <code>posted_rate</code> values (1 month, 2 months, 12 months, or a full new year).
           The active model scores these loads first to diagnose where and why predictions drifted before retraining.
         </p>
         <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -362,13 +413,13 @@ export default function ContinuousLearning({ onModelUpdated }) {
         )}
       </div>
 
-      {/* Step 2 & Step 3: Expert Diagnosis + Sliding Window Retrain */}
+      {/* Step 2 & Step 3: Expert Diagnosis + Custom Window + Supporting Docs + Retrain */}
       {currentAudit && (
         <div className="grid-2">
           <div className="card">
             <h3 className="card-title">
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                <FileText size={18} /> Step 2: Domain Expert Drift Report
+                <FileText size={18} /> Step 2: Domain Expert Diagnosis &amp; Documents
               </span>
               <a
                 className="btn btn-secondary"
@@ -384,21 +435,43 @@ export default function ContinuousLearning({ onModelUpdated }) {
                 <label>Reviewer / Expert Name</label>
                 <input value={expertName} onChange={(e) => setExpertName(e.target.value)} />
               </div>
+
               <div className="form-group">
-                <label>Rolling Window Size</label>
-                <select value={windowMonths} onChange={(e) => setWindowMonths(Number(e.target.value))}>
-                  <option value={6}>6 Months (Fast Adaptation)</option>
-                  <option value={10}>10 Months (Drops Oldest 2 mo when adding 2 mo)</option>
-                  <option value={12}>12 Months (Full Annual Seasonality)</option>
-                  <option value={18}>18 Months</option>
-                  <option value={0}>All History (Expanding Window)</option>
+                <label>Rolling Window Preset</label>
+                <select
+                  value={windowPreset}
+                  onChange={(e) => {
+                    const v = e.target.value
+                    setWindowPreset(v)
+                    if (v !== 'custom') setWindowMonths(Number(v))
+                  }}
+                >
+                  <option value="6">6 Months</option>
+                  <option value="10">10 Months (Drop oldest 2 mo when adding 2 mo)</option>
+                  <option value="12">12 Months (Full Annual Seasonality)</option>
+                  <option value="18">18 Months</option>
+                  <option value="0">All History (Expanding Window)</option>
+                  <option value="custom">Custom Exact Months...</option>
                 </select>
               </div>
+
+              {windowPreset === 'custom' && (
+                <div className="form-group full">
+                  <label>Exact Rolling Window Length (Months, 1–60)</label>
+                  <input
+                    type="number"
+                    min="1"
+                    max="60"
+                    value={windowMonths}
+                    onChange={(e) => setWindowMonths(Math.max(1, Math.min(60, Number(e.target.value) || 1)))}
+                  />
+                </div>
+              )}
             </div>
 
             <div style={{ marginTop: 12 }}>
               <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)', display: 'block', marginBottom: 6 }}>
-                Why did rates shift? (Select expert cause tags)
+                Why did rates shift? (Select causes or add custom &quot;Other&quot; reason)
               </label>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                 {REASON_OPTIONS.map((tag) => {
@@ -415,6 +488,36 @@ export default function ContinuousLearning({ onModelUpdated }) {
                     </button>
                   )
                 })}
+                {customOnlyTags.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => toggleTag(tag)}
+                    className="btn btn-primary"
+                    style={{ padding: '6px 10px', fontSize: 12 }}
+                    title="Click to remove"
+                  >
+                    {tag} ×
+                  </button>
+                ))}
+              </div>
+              <div style={{ display: 'flex', gap: 8, marginTop: 8 }}>
+                <input
+                  type="text"
+                  value={customReason}
+                  onChange={(e) => setCustomReason(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault()
+                      addCustomReason()
+                    }
+                  }}
+                  placeholder="Other reason (e.g., Port Strike, Tariff Change, New Customer RFP)"
+                  style={{ flex: 1, padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border)', fontSize: 13 }}
+                />
+                <button type="button" className="btn btn-secondary" onClick={addCustomReason} style={{ padding: '7px 12px', fontSize: 12.5 }}>
+                  <Plus size={14} /> Add Reason
+                </button>
               </div>
             </div>
 
@@ -424,9 +527,47 @@ export default function ContinuousLearning({ onModelUpdated }) {
                 rows={3}
                 value={expertNotes}
                 onChange={(e) => setExpertNotes(e.target.value)}
-                placeholder="e.g., Q4 peak retail restocking and diesel fuel surcharge pushed Midwest dry van rates +4% above October baseline..."
+                placeholder="Explain operational or market reasons behind observed drift..."
                 style={{ padding: 10, borderRadius: 8, border: '1px solid var(--border)', fontFamily: 'inherit', fontSize: 13 }}
               />
+            </div>
+
+            <div style={{ marginTop: 12, padding: 10, borderRadius: 8, background: 'var(--surface-alt)', border: '1px solid var(--border)' }}>
+              <label style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
+                <Paperclip size={14} /> Attach Supporting Documents (PDF, DOCX, CSV, TXT, PNG)
+              </label>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                <input
+                  type="file"
+                  multiple
+                  accept=".pdf,.docx,.doc,.txt,.md,.csv,.png,.jpg,.json"
+                  onChange={(e) => setDocFiles(Array.from(e.target.files || []))}
+                  style={{ fontSize: 12.5 }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  disabled={docFiles.length === 0 || uploadingDocs}
+                  onClick={uploadSupportingDocs}
+                  style={{ padding: '6px 12px', fontSize: 12 }}
+                >
+                  {uploadingDocs ? 'Uploading...' : `Attach (${docFiles.length})`}
+                </button>
+              </div>
+              {attachedDocs.length > 0 && (
+                <div style={{ marginTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  {attachedDocs.map((d) => (
+                    <a
+                      key={d.filename}
+                      href={`/api/cl/expert-docs/${currentAudit.audit_id}/${encodeURIComponent(d.filename)}`}
+                      className="badge badge-success"
+                      style={{ textDecoration: 'none' }}
+                    >
+                      {d.filename} ({Math.max(1, Math.round(d.size_bytes / 1024))} KB)
+                    </a>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div style={{ marginTop: 12, display: 'flex', alignItems: 'center', gap: 10 }}>
@@ -450,7 +591,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
                   Rolling Window Plan ({windowPreview.window_months === 0 ? 'All History' : `${windowPreview.window_months} Months`})
                 </div>
                 <div style={{ fontSize: 12.5 }}>
-                  <strong>Keeping:</strong> {windowPreview.kept_months.join(', ')} ({windowPreview.rows_kept.toLocaleString()} loads)
+                  <strong>Keeping ({windowPreview.kept_months.length} mo):</strong> {windowPreview.kept_months.join(', ')} ({windowPreview.rows_kept.toLocaleString()} loads)
                 </div>
                 <div style={{ fontSize: 12.5, marginTop: 3 }}>
                   <strong>Trimming Old Months:</strong>{' '}
@@ -465,9 +606,9 @@ export default function ContinuousLearning({ onModelUpdated }) {
               <div className="form-group">
                 <label>Training Mode</label>
                 <select value={mode} onChange={(e) => setMode(e.target.value)}>
-                  <option value="eco">Eco — Render Free Safe (&lt;512 MiB, ~15s)</option>
-                  <option value="fast">Fast Ensemble (LGB + CAT + XGB, ~2m)</option>
-                  <option value="full">Full 8-Model Ensemble (~4.5m)</option>
+                  <option value="eco">Eco — Render Free Safe (&lt;512 MiB, ~22s)</option>
+                  <option value="fast">Fast Ensemble — Local/2GB+ (LGB + CAT + XGB, ~2m)</option>
+                  <option value="full">Full 8-Model Ensemble — Local Recommended (~4.5m)</option>
                 </select>
               </div>
               <div className="form-group" style={{ justifyContent: 'flex-end' }}>
@@ -480,6 +621,10 @@ export default function ContinuousLearning({ onModelUpdated }) {
                   Filter target outliers (0.65x–1.65x)
                 </label>
               </div>
+            </div>
+
+            <div style={{ marginTop: 10, fontSize: 12, color: 'var(--muted)', background: 'var(--surface-alt)', padding: '8px 10px', borderRadius: 8 }}>
+              <strong>Deployment Tip:</strong> On Render Free (512 MiB ephemeral disk), use <code>Eco</code> for live demos or train <code>Full</code> locally, export/commit <code>ensemble_bundle.joblib</code>, and push to Git for permanent updates.
             </div>
 
             <div style={{ marginTop: 14 }}>
@@ -536,6 +681,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
                 <th>Audit RMSE</th>
                 <th>Bias</th>
                 <th>Expert Tags</th>
+                <th>Docs</th>
                 <th>Retrained Run</th>
                 <th>Report</th>
               </tr>
@@ -543,7 +689,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
             <tbody>
               {(statusData?.audits || []).length === 0 ? (
                 <tr>
-                  <td colSpan={8} style={{ textAlign: 'center', color: 'var(--muted)', padding: 16 }}>
+                  <td colSpan={9} style={{ textAlign: 'center', color: 'var(--muted)', padding: 16 }}>
                     No drift audits recorded yet. Upload actuals or click &quot;Load Demo Actuals&quot; above.
                   </td>
                 </tr>
@@ -556,6 +702,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
                     <td>${a.clean_rmse?.toFixed(2)}</td>
                     <td>{a.clean_bias >= 0 ? `+$${a.clean_bias?.toFixed(2)}` : `-$${Math.abs(a.clean_bias)?.toFixed(2)}`}</td>
                     <td>{a.reason_tags?.length ? a.reason_tags.join(', ') : '—'}</td>
+                    <td>{a.supporting_docs?.length || 0}</td>
                     <td>{a.retrain_run_id ? <code>{a.retrain_run_id}</code> : 'Pending'}</td>
                     <td>
                       <a href={`/api/cl/report/${a.audit_id}`} style={{ color: 'var(--primary)', fontWeight: 600 }}>

@@ -41,6 +41,7 @@ from continuous_learning import (
     retrain_with_sliding_window,
 )
 from db import (
+    add_audit_supporting_docs,
     delete_prediction_log,
     get_drift_audit,
     init_db,
@@ -111,17 +112,17 @@ class ExpertReportRequest(BaseModel):
     expert_name: str = Field(default="Pricing Operations")
     reason_tags: list[str] = Field(default_factory=list)
     expert_notes: str = ""
-    recommended_window_months: int = Field(default=10, ge=0, le=36)
+    recommended_window_months: int = Field(default=10, ge=0, le=60)
 
 
 class WindowPreviewRequest(BaseModel):
     audit_id: str
-    window_months: int = Field(default=10, ge=0, le=36)
+    window_months: int = Field(default=10, ge=0, le=60)
 
 
 class CLRetrainRequest(BaseModel):
     audit_id: str
-    window_months: int = Field(default=10, ge=0, le=36)
+    window_months: int = Field(default=10, ge=0, le=60)
     mode: str = Field(default="eco", pattern="^(eco|fast|full)$")
     filter_outliers: bool = True
     auto_promote: bool = True
@@ -667,6 +668,37 @@ def cl_reset_master() -> dict[str, Any]:
     return {"reset": True, "master_summary": get_master_summary()}
 
 
+@app.post("/api/cl/expert-docs/{audit_id}")
+async def cl_upload_expert_docs(audit_id: str, files: list[UploadFile] = File(...)) -> dict[str, Any]:
+    rec = get_drift_audit(audit_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Audit ID not found.")
+    doc_dir = APP_DATA_DIR / "expert_docs" / audit_id
+    doc_dir.mkdir(parents=True, exist_ok=True)
+    saved_docs = []
+    for f in files:
+        safe_name = Path(f.filename or "document.txt").name
+        content = await f.read()
+        target = doc_dir / safe_name
+        target.write_bytes(content)
+        saved_docs.append({
+            "filename": safe_name,
+            "size_bytes": len(content),
+            "uploaded_at": datetime.now(timezone.utc).isoformat(),
+        })
+    all_docs = add_audit_supporting_docs(audit_id, saved_docs)
+    return {"audit_id": audit_id, "supporting_docs": all_docs}
+
+
+@app.get("/api/cl/expert-docs/{audit_id}/{filename}")
+def cl_download_expert_doc(audit_id: str, filename: str) -> FileResponse:
+    safe_name = Path(filename).name
+    target = APP_DATA_DIR / "expert_docs" / audit_id / safe_name
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Supporting document not found.")
+    return FileResponse(str(target), filename=safe_name)
+
+
 @app.get("/api/cl/report/{audit_id}")
 def cl_download_report(audit_id: str) -> PlainTextResponse:
     rec = get_drift_audit(audit_id)
@@ -696,6 +728,7 @@ def cl_download_report(audit_id: str) -> PlainTextResponse:
         f"- Reason Tags: {', '.join(rec.get('reason_tags') or ['None'])}",
         f"- Recommended Window: {rec.get('recommended_window_months') or 'N/A'} months",
         f"- Notes: {rec.get('expert_notes') or 'N/A'}",
+        f"- Supporting Documents: {', '.join([d['filename'] for d in (rec.get('supporting_docs') or [])]) or 'None'}",
     ]
     if rec.get("retrain_summary"):
         rs = rec["retrain_summary"]

@@ -73,7 +73,8 @@ def init_db() -> None:
                 expert_notes TEXT,
                 recommended_window_months INTEGER,
                 retrain_run_id TEXT,
-                retrain_summary_json TEXT
+                retrain_summary_json TEXT,
+                supporting_docs_json TEXT
             )
             """
         )
@@ -258,6 +259,7 @@ def get_drift_audit(audit_id: str) -> dict[str, Any] | None:
     item["reason_tags"] = json.loads(item.pop("reason_tags_json") or "[]")
     rs = item.pop("retrain_summary_json")
     item["retrain_summary"] = json.loads(rs) if rs else None
+    item["supporting_docs"] = json.loads(item.pop("supporting_docs_json", None) or "[]")
     return item
 
 
@@ -273,5 +275,24 @@ def list_drift_audits(limit: int = 20) -> list[dict[str, Any]]:
         item["reason_tags"] = json.loads(item.pop("reason_tags_json") or "[]")
         rs = item.pop("retrain_summary_json")
         item["retrain_summary"] = json.loads(rs) if rs else None
+        item["supporting_docs"] = json.loads(item.pop("supporting_docs_json", None) or "[]")
         out.append(item)
     return out
+
+def add_audit_supporting_docs(audit_id: str, docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    with get_conn() as conn:
+        try:
+            conn.execute("ALTER TABLE drift_audits ADD COLUMN supporting_docs_json TEXT")
+        except sqlite3.OperationalError:
+            pass
+        row = conn.execute("SELECT supporting_docs_json FROM drift_audits WHERE audit_id = ?", (audit_id,)).fetchone()
+        if row is None:
+            raise ValueError(f"Audit ID not found: {audit_id}")
+        existing = json.loads(row["supporting_docs_json"] or "[]")
+        merged = existing + docs
+        conn.execute(
+            "UPDATE drift_audits SET supporting_docs_json = ? WHERE audit_id = ?",
+            (json.dumps(merged), audit_id),
+        )
+        conn.commit()
+    return merged
