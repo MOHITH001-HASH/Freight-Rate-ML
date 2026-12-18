@@ -1,10 +1,10 @@
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,13 +20,26 @@ from model_service import load_bundle, predict_dataframe, train_and_save_bundle
 
 
 def main() -> None:
-    meta = train_and_save_bundle(
-        mode="full",
-        filter_outliers=True,
-        holdout_start="2025-09-01",
-        progress_cb=lambda pct, msg: print(f"[{pct:3d}%] {msg}"),
+    parser = argparse.ArgumentParser(description="Train ensemble bundle and/or generate validation & December predictions.")
+    parser.add_argument(
+        "--predict-only",
+        action="store_true",
+        help="Skip training and score using existing models/ensemble_bundle.joblib (e.g. after src/retrain.py).",
     )
-    bundle = load_bundle()
+    args = parser.parse_args()
+
+    if args.predict_only:
+        bundle = load_bundle()
+        meta = bundle["metadata"]
+        print(f"Loaded existing bundle: {meta['run_id']} ({meta['mode']})")
+    else:
+        meta = train_and_save_bundle(
+            mode="full",
+            filter_outliers=True,
+            holdout_start="2025-09-01",
+            progress_cb=lambda pct, msg: print(f"[{pct:3d}%] {msg}"),
+        )
+        bundle = load_bundle()
 
     val_raw = pd.read_csv(DATA_DIR / "validation.csv")
     template = pd.read_csv(DATA_DIR / "validation_predictions_template.csv")
@@ -67,7 +80,7 @@ def main() -> None:
         "december_predictions": out_dec[["date", "predicted_rate"]].to_dict(orient="records"),
     }
     (REPORTS_DIR / "prediction_summary.json").write_text(json.dumps(summary, indent=2))
-    print("Saved validation_predictions.csv, data/december_chart_inputs.csv, models/ensemble_bundle.joblib")
+    print("Saved validation_predictions.csv, data/december_chart_inputs.csv, reports/prediction_summary.json")
 
 
 if __name__ == "__main__":

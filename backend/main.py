@@ -581,6 +581,26 @@ async def cl_audit_upload(file: UploadFile | None = File(default=None), demo_sep
     }
 
 
+@app.get("/api/cl/audit/{audit_id}")
+def cl_get_audit(audit_id: str) -> dict[str, Any]:
+    rec = get_drift_audit(audit_id)
+    if rec is None:
+        raise HTTPException(status_code=404, detail="Audit ID not found.")
+    pending_path = APP_DATA_DIR / f"pending_actuals_{audit_id}.csv"
+    return {
+        "audit_id": rec["audit_id"],
+        "filename": rec["filename"],
+        "created_at": rec["created_at"],
+        "audit": rec["audit"],
+        "expert_name": rec.get("expert_name"),
+        "reason_tags": rec.get("reason_tags") or [],
+        "expert_notes": rec.get("expert_notes") or "",
+        "recommended_window_months": rec.get("recommended_window_months"),
+        "supporting_docs": rec.get("supporting_docs") or [],
+        "has_pending_csv": pending_path.is_file(),
+    }
+
+
 @app.post("/api/cl/window-preview")
 def cl_window_preview(req: WindowPreviewRequest) -> dict[str, Any]:
     pending_path = APP_DATA_DIR / f"pending_actuals_{req.audit_id}.csv"

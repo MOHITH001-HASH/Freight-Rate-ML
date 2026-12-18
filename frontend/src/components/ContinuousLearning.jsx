@@ -115,6 +115,28 @@ export default function ContinuousLearning({ onModelUpdated }) {
     return () => clearInterval(timer)
   }, [job])
 
+  const resumeAudit = async (auditId) => {
+    setError('')
+    try {
+      const res = await fetch(`/api/cl/audit/${auditId}`)
+      const data = await res.json()
+      if (!res.ok) throw new Error(data.detail || 'Could not load audit')
+      setCurrentAudit(data)
+      if (data.expert_name) setExpertName(data.expert_name)
+      if (data.reason_tags) setReasonTags(data.reason_tags)
+      if (data.expert_notes) setExpertNotes(data.expert_notes)
+      if (data.supporting_docs) setAttachedDocs(data.supporting_docs)
+      if (data.recommended_window_months !== null && data.recommended_window_months !== undefined) {
+        setWindowMonths(data.recommended_window_months)
+      }
+      if (!data.has_pending_csv) {
+        setNotice('Loaded audit metrics; original pending CSV is no longer on disk (ephemeral reset), so re-upload the CSV to retrain.')
+      }
+    } catch (err) {
+      setError(err.message)
+    }
+  }
+
   const runAudit = async (demo = false) => {
     setError('')
     setNotice('')

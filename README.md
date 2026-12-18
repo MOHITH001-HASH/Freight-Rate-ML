@@ -1,49 +1,91 @@
-# Freight Rate Prediction Challenge & Full-Stack ML Platform
+# Freight Rate Prediction & Self-Updating ML Platform
 
-End-to-end freight load rate (`posted_rate`) prediction pipeline and full-stack web application (**FastAPI + React + SQLite**) built on `train_test.csv` (48,000 Jan-Oct 2025 loads), `validation.csv` (12,000 Nov-Dec 2025 loads), and `december_chart_inputs.csv`.
+End-to-end freight load rate (`posted_rate`) forecasting pipeline and full-stack web application (**FastAPI + React + SQLite + Docker**) built on `train_test.csv` (48,000 Jan–Oct 2025 loads), `validation.csv` (12,000 Nov–Dec 2025 loads), and `december_chart_inputs.csv`.
 
-## Key Data-Quality Findings & Modeling Solutions
+---
 
-1. **Regime-Switching Leakage Trap (`quote_signal`)**: `quote_signal` correlates with rate/mile at $r = +0.996$ in Jan/Feb/Mar/Jun/Sep, $r = -0.993$ in Apr/May/Jul/Oct, and $r \approx 0.00$ (i.i.d. noise around $2.05 \pm 0.22$) in August and throughout `validation.csv` (Nov-Dec), while being absent from `december_chart_inputs.csv`. We exclude `quote_signal` completely.
-2. **Negative Weight Sign-Flips & Missingness**: 292 training and 145 validation loads have negative weights (`-47,500` to `-5,000` lb) whose rates scale with `abs(weight)`. We repair signs with `abs(weight)`, add a missingness flag, and impute missing values with the training median (`31,496` lb).
-3. **Missing `market_index` & Row Noise**: Missing `market_index` values (374 train, 249 validation) are imputed using the same-day `daily_mi` mean, which also serves as a denoised macro market feature.
-4. **Target Label Outliers (1.41%)**: 677 training loads (`0.16x-0.65x` or `1.65x-5.42x` equipment-distance medians) are uncorrelated with any feature and are filtered from training.
-5. **Unseen Cities & Temporal Extrapolation**: `validation.csv` introduces 8 cities absent from `train_test.csv`. We model rate-per-mile (`posted_rate / distance`) via an alternating **Hybrid Temporal Decomposition**:
-   - **Linear/Ridge Temporal Basis**: continuous drift (`t_year`), annual harmonics, `daily_mi`, `mi_row_diff`, day-of-week harmonics, and a quarter-end surge ramp (last 16 days of Mar/Jun/Sep/Dec).
-   - **Non-Linear Ensemble on Extrapolation-Safe Spatial/Load Features**: **LightGBM (35%) + CatBoost (35%) + XGBoost (20%) + MLP (10%)**, averaged across 2 random seeds.
+## What Is What (Project Structure & File Guide)
 
-## Validation Results
+| Path | What It Is & What It Does |
+|---|---|
+| `data/train_test.csv` | Baseline labeled training dataset (48,000 loads, `2025-01-01` to `2025-10-31`). |
+| `data/validation.csv` | Unlabeled validation loads (12,000 loads, `2025-11-01` to `2025-12-31`, includes 8 unseen cities). |
+| `data/validation_predictions_template.csv` | Submission ID template (`TE-000001` through `TE-012000`). |
+| `data/december_chart_inputs.csv` | Fixed 31-day December 2025 lane benchmark (`Lexington -> Fort Wayne`, 360 mi, Dry Van, 32,000 lb). |
+| `src/features.py` | Data cleaning (`quote_signal` removal, `abs(weight)`, `daily_mi` imputation) and extrapolation-safe geospatial/temporal features (`X_tree`, `X_time`). |
+| `src/validate.py` | Runs 3-fold expanding-window temporal CV + 8-city unseen-city spatial validation and generates EDA/CV charts in `reports/`. |
+| `src/model_service.py` | Core training/inference engine supporting `eco` (<512 MiB LightGBM), `fast` (LGB+CAT+XGB), and `full` (8-model ensemble) modes. |
+| `src/continuous_learning.py` | Post-mortem drift audit, sliding-window merge/trim (`merge_and_slice_window`), Champion-vs-Challenger gating, and rollback logic. |
+| `src/train_and_predict.py` | Initial full-dataset training CLI that outputs `models/ensemble_bundle.joblib`, `validation_predictions.csv`, and `data/december_chart_inputs.csv`. |
+| `src/retrain.py` | **CLI command for retraining when new labeled actuals arrive** (audits new data, trims rolling month window, retrains, logs to SQLite, saves updated bundle). |
+| `src/generate_report.py` | Generates `reports/Freight_Rate_ML_Report.pdf` and `.docx` with validation metrics and charts. |
+| `backend/main.py` | FastAPI REST API + static React SPA server (`http://127.0.0.1:8000`). |
+| `backend/db.py` | SQLite persistence (`app_data/freight.db`) for quote history, training runs, drift audits, expert diagnoses, and attached documents. |
+| `frontend/` | React 18 + Vite + Recharts UI (`Rate Estimator`, `Continuous Learning`, `Model Training Lab`, `EDA & Validation`, `Batch & Scorer`). |
+| `models/ensemble_bundle.joblib` | Active deployed model bundle (contains fitted Ridge + GBDT/MLP models, 72 city coordinates, `daily_mi`, and imputation medians). |
+| `models/ensemble_bundle.prev.joblib` | Previous Champion backup used for 1-click rollback. |
+| `app_data/` | Local runtime storage (`master_labeled_data.csv`, `freight.db`, `expert_docs/`). *(Ignored by Git.)* |
+| `score.py` | Official assessment validator producing `scorer_results/candidate_december.png`. |
+| `Dockerfile` & `render.yaml` | 2-stage Docker build + Render Blueprint for cloud deployment. |
 
-| Model | Fold 1 (Jul-Aug) Clean RMSE | Fold 2 (Aug-Sep) Clean RMSE | Fold 3 (Sep-Oct) Clean RMSE | Fold 3 Clean MAE | Fold 3 Clean R2 | Unseen-City Clean RMSE |
-|---|---:|---:|---:|---:|---:|---:|
-| Baseline LGBM (Raw, No Time Decomp.) | $149.22 | $161.29 | $163.49 | $113.15 | 0.98587 | N/A |
-| Hybrid Ridge + MLP | $71.44 | $49.58 | $50.43 | $34.97 | 0.99866 | $54.62 |
-| Hybrid Ridge + XGBoost | $89.53 | $45.33 | $45.69 | $31.65 | 0.99890 | $55.26 |
-| Hybrid Ridge + LightGBM | $94.81 | $45.26 | $45.22 | $31.22 | 0.99892 | $55.33 |
-| Hybrid Ridge + CatBoost | $85.96 | $44.21 | $45.44 | $31.50 | 0.99891 | $53.58 |
-| **Hybrid Ensemble (35/35/20/10)** | **$87.72** | **$44.41** | **$45.14** | **$31.24** | **0.99892** | **$53.63** |
+---
 
-## Project Structure
+## How to Retrain When You Have New Data
 
-- `data/`: `train_test.csv`, `validation.csv`, `validation_predictions_template.csv`, `december_chart_inputs.csv`
-- `src/`: `features.py`, `validate.py`, `model_service.py`, `train_and_predict.py`, `generate_report.py`
-- `backend/`: FastAPI application (`main.py`) & SQLite persistence (`db.py`)
-- `frontend/`: React + Vite + Recharts interactive dashboard (built into `frontend/dist/`)
-- `models/`: Persisted `ensemble_bundle.joblib` artifact (created on training)
-- `app_data/`: Local SQLite database (`freight.db`) storing training runs and quote history
-- `score.py`: Official validation and December chart script (`scorer_results/candidate_december.png`)
+Whenever you receive new labeled actuals (e.g., `nov_dec_actuals.csv` or `new_year_train.csv` containing `posted_rate` and load columns `pickup, delivery, equipment, weight, date`), you can retrain either via **CLI (recommended for `Full` 8-model training & permanent Git deploy)** or via the **Web UI**.
 
+### Option A: Retrain Locally via CLI (Recommended)
 
-## Continuous Learning & Self-Updating Pipeline
+1. **Activate your environment**:
+   ```powershell
+   cd "C:\Users\Mohit Paladugu\Downloads\freight-rate-ml"
+   .venv\Scripts\activate
+   ```
 
-- **Actuals Ingestion & Drift Audit (`POST /api/cl/audit`)**: Upload labeled actuals (`posted_rate` included) to evaluate the active Champion model before retraining—reporting clean/all RMSE, MAE, MAPE, bias, monthly/equipment/lane error breakdowns, and data-quality diagnostics (`quote_signal` trap, negative weights, outliers, unseen cities).
-- **Expert Diagnosis Capture (`POST /api/cl/expert-report`)**: Record domain expert cause tags and rationale in SQLite and export downloadable `.md` post-mortem reports (`GET /api/cl/report/{audit_id}`).
-- **Configurable Sliding-Window Retraining (`POST /api/cl/retrain`)**: Merges old + new actuals (deduplicated by `load_id`) and trims to the newest `6 / 10 / 12 / 18` months (e.g., dropping `Jan-Feb` when `Nov-Dec` arrives on a 10-month window).
-- **Render-Free-Safe `eco` Mode**: Single-threaded `float32` LightGBM + Ridge temporal decomposition (`~22s`, verified peak **347.2 MiB** inside a `--memory=512m` Docker container), plus Champion-vs-Challenger comparison, 1-click rollback (`POST /api/cl/rollback`), and bundle export (`GET /api/cl/export-bundle`).
-## How to Run
+2. **Run the sliding-window retrain command**:
+   ```powershell
+   python src/retrain.py `
+     --actuals path\to\new_actuals.csv `
+     --window-months 10 `
+     --mode full `
+     --expert-name "Mohit" `
+     --reasons "Seasonal Capacity Crunch" "Fuel Surcharge Shift" `
+     --notes "Added Nov-Dec actuals; rolling 10-month window automatically drops Jan-Feb."
+   ```
+   **What each flag means**:
+   - `--actuals`: Path to your new labeled CSV (`posted_rate` required).
+   - `--window-months`: How many recent months to keep after merging old + new data (e.g., `10` drops the oldest 2 months when 2 new months arrive; `12` keeps 1 full year; `0` keeps all history).
+   - `--mode`:
+     - `full`: Trains 2 seeds × (`LightGBM + CatBoost + XGBoost + MLP`) — highest accuracy (~4.5 min).
+     - `fast`: Trains 1 seed × (`LightGBM + CatBoost + XGBoost`) (~2 min).
+     - `eco`: Single-threaded `float32` `LightGBM + Ridge` (~22s, fits inside 512 MiB RAM).
+   - `--reasons` / `--notes`: Saves your domain explanation into SQLite (`app_data/freight.db`) and `reports/retrain_summary_<run_id>.json`.
 
-### 1. Setup & Train Model Bundle
-```bash
+3. **(Optional) Refresh validation predictions with the newly retrained bundle & run `score.py`**:
+   ```powershell
+   python src/train_and_predict.py --predict-only
+   python score.py --predictions validation_predictions.csv --december-predictions data/december_chart_inputs.csv
+   ```
+
+4. **Push updated model bundle to GitHub (auto-updates Render)**:
+   ```powershell
+   git add models/ensemble_bundle.joblib models/ensemble_bundle.prev.joblib reports/
+   git commit -m "Retrain model bundle on new rolling window data"
+   git push origin master
+   ```
+
+### Option B: Retrain Directly in the Web UI (`Continuous Learning` Tab)
+1. Open the **Continuous Learning** tab (`http://127.0.0.1:8000` locally or your Render URL).
+2. **Step 1**: Upload your new labeled CSV (must include `posted_rate`) → click **Upload Actuals & Audit Errors** to inspect RMSE, MAE, Bias, and diagnostics before retraining.
+3. **Step 2**: Choose preset or custom **Other** reasons, attach supporting documents (`.pdf`, `.docx`, `.csv`, `.txt`), and set your **Rolling Window** (`6 / 10 / 12 / 18 / Custom N / All`).
+4. **Step 3**: Choose **`Eco`** (if running on Render Free 512 MiB) or **`Full`** (if running locally), click **Merge Window, Retrain & Evaluate**, and click **Export Model Bundle** to back up the `.joblib` if running on an ephemeral cloud disk.
+
+---
+
+## Initial Setup, Validation & App Launch
+
+### 1. First-Time Environment Setup & Baseline Training
+```powershell
 python -m venv .venv
 .venv\Scripts\activate
 python -m pip install -r requirements.txt
@@ -54,11 +96,35 @@ python score.py --predictions validation_predictions.csv --december-predictions 
 python src/generate_report.py
 ```
 
-### 2. Launch Full-Stack Web Application
-```bash
-# Build frontend (already pre-built in frontend/dist)
+### 2. Launch Full-Stack Web App Locally
+```powershell
+# Build React frontend (pre-built in frontend/dist)
 cd frontend && npm install && npm run build && cd ..
 
-# Start unified FastAPI + React app at http://127.0.0.1:8000
+# Start FastAPI + React UI at http://127.0.0.1:8000
 uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
+
+### 3. Run via Docker
+```powershell
+docker build -t freight-rate-ml .
+docker run -p 8000:8000 freight-rate-ml
+```
+
+---
+
+## Key Data-Quality Findings & Validation Benchmarks
+
+1. **`quote_signal` Leakage Trap**: Correlates at $r = +0.996$ in Jan/Feb/Mar/Jun/Sep and $r = -0.993$ in Apr/May/Jul/Oct, then becomes pure noise ($r \approx 0.00$, $2.05 \pm 0.22$) in August and across `validation.csv` (Nov–Dec), and is absent from `december_chart_inputs.csv`. Dropped completely.
+2. **Negative `weight` Sign-Flips**: 292 train and 145 validation rows had negative weights (`-47,500` to `-5,000` lb) scaling with `abs(weight)`; repaired via `abs(weight)` + missingness flag + median imputation (`31,496` lb).
+3. **Missing `market_index` & Outliers**: Imputed via same-day `daily_mi`; 677 (`1.41%`) uncorrelated target outliers (`<0.65x` or `>1.65x` equipment-distance median) filtered from training.
+4. **8 Unseen Cities in Validation**: Modeled via continuous coordinates, Haversine distance, circuity, and bearing instead of city-name IDs.
+
+| Model | Fold 1 (Jul–Aug) Clean RMSE | Fold 2 (Aug–Sep) Clean RMSE | Fold 3 (Sep–Oct) Clean RMSE | Fold 3 Clean MAE | Fold 3 Clean R² | Unseen-City Clean RMSE |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline LGBM (Raw, No Time Decomp.) | $149.22 | $161.29 | $163.49 | $113.15 | 0.98587 | N/A |
+| Hybrid Ridge + MLP | $71.44 | $49.58 | $50.43 | $34.97 | 0.99866 | $54.62 |
+| Hybrid Ridge + XGBoost | $89.53 | $45.33 | $45.69 | $31.65 | 0.99890 | $55.26 |
+| Hybrid Ridge + LightGBM | $94.81 | $45.26 | $45.22 | $31.22 | 0.99892 | $55.33 |
+| Hybrid Ridge + CatBoost | $85.96 | $44.21 | $45.44 | $31.50 | 0.99891 | $53.58 |
+| **Hybrid Ensemble (35/35/20/10)** | **$87.72** | **$44.41** | **$45.14** | **$31.24** | **0.99892** | **$53.63** |
