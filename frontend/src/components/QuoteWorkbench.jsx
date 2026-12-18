@@ -200,6 +200,20 @@ export default function QuoteWorkbench({ meta }) {
             </div>
           </form>
 
+          {prediction?.breakdown?.distance_warning && (
+            <div className="alert alert-warn" style={{ marginTop: 12, marginBottom: 0 }}>
+              <div>{prediction.breakdown.distance_warning}</div>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                style={{ marginTop: 8, padding: '5px 10px', fontSize: 12 }}
+                onClick={() => setDistance('')}
+              >
+                Clear to Auto Road Distance
+              </button>
+            </div>
+          )}
+
           {Number(weight) < 0 && (
             <div className="alert alert-warn" style={{ marginTop: 12, marginBottom: 0 }}>
               Negative weight detected — pipeline automatically repairs sign-flip via <code>abs(weight)</code>.

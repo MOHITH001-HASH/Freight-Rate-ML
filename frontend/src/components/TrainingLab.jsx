@@ -21,8 +21,19 @@ export default function TrainingLab({ meta, onModelUpdated }) {
     } catch (_) {}
   }
 
+  const checkActiveJob = async () => {
+    try {
+      const r = await fetch('/api/train/active')
+      if (r.ok) {
+        const d = await r.json()
+        if (d.active && d.job) setJob(d.job)
+      }
+    } catch (_) {}
+  }
+
   useEffect(() => {
     loadRuns()
+    checkActiveJob()
   }, [])
 
   useEffect(() => {
@@ -60,6 +71,7 @@ export default function TrainingLab({ meta, onModelUpdated }) {
         }),
       })
       const data = await res.json()
+      if (res.status === 409) { await checkActiveJob(); return }
       if (!res.ok) throw new Error(data.detail || 'Could not start training')
       setJob({ job_id: data.job_id, status: 'queued', progress: 0, message: 'Starting training...' })
     } catch (err) {

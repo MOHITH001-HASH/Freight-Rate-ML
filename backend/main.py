@@ -254,6 +254,11 @@ def predict_single(req: PredictRequest) -> dict[str, Any]:
         "circuity_ratio": round(dist / max(hav, 1.0), 3),
         "weight_sign_repaired": neg_repaired,
         "cleaned_weight": clean_w,
+        "distance_warning": (
+            f"Entered distance ({dist} mi) is below the 70-mile dataset floor or straight-line Haversine ({round(hav, 1)} mi)."
+            if (dist < 70.0 or dist < hav * 0.9)
+            else None
+        ),
         "unseen_city_involved": (
             req.pickup in set(bundle.get("unseen_val_cities", []))
             or req.delivery in set(bundle.get("unseen_val_cities", []))
@@ -492,6 +497,14 @@ def start_training(req: TrainRequest) -> dict[str, str]:
     thread = threading.Thread(target=_run_training_job, args=(job_id, req), daemon=True)
     thread.start()
     return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/api/train/active")
+async def get_active_training_job() -> dict[str, Any]:
+    for job in _STATE["jobs"].values():
+        if job.get("status") in {"queued", "running"}:
+            return {"active": True, "job": job}
+    return {"active": False, "job": None}
 
 
 @app.get("/api/train/status/{job_id}")

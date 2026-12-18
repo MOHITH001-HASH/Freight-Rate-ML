@@ -65,8 +65,19 @@ export default function ContinuousLearning({ onModelUpdated }) {
     } catch (_) {}
   }
 
+  const checkActiveJob = async () => {
+    try {
+      const r = await fetch('/api/train/active')
+      if (r.ok) {
+        const d = await r.json()
+        if (d.active && d.job) setJob(d.job)
+      }
+    } catch (_) {}
+  }
+
   useEffect(() => {
     loadStatus()
+    checkActiveJob()
   }, [])
 
   useEffect(() => {
@@ -211,6 +222,7 @@ export default function ContinuousLearning({ onModelUpdated }) {
         }),
       })
       const data = await res.json()
+      if (res.status === 409) { await checkActiveJob(); return }
       if (!res.ok) throw new Error(data.detail || 'Could not start retraining.')
       setJob({ job_id: data.job_id, status: 'queued', progress: 0, message: 'Starting rolling-window retrain...' })
     } catch (err) {
