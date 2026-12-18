@@ -168,6 +168,7 @@ body {
   border-radius: 12px;
   padding: 18px 20px;
   box-shadow: var(--shadow);
+  min-width: 0;
 }
 
 .card-title {
@@ -213,7 +214,7 @@ body {
 
 .form-grid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 
@@ -221,6 +222,7 @@ body {
   display: flex;
   flex-direction: column;
   gap: 5px;
+  min-width: 0;
 }
 
 .form-group.full {
@@ -234,7 +236,11 @@ body {
 }
 
 .form-group input,
-.form-group select {
+.form-group select,
+.form-group textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   padding: 9px 11px;
   border-radius: 8px;
   border: 1px solid var(--border);
@@ -242,6 +248,11 @@ body {
   color: var(--text);
   background: #fff;
   outline: none;
+}
+
+input[type="file"] {
+  max-width: 100%;
+  min-width: 0;
 }
 
 .form-group input:focus,

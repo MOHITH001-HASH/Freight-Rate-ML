@@ -76,6 +76,11 @@ Whenever you receive new labeled actuals (e.g., `nov_dec_actuals.csv` or `new_ye
    git push origin master
    ```
 
+
+### Rolling Window & Multi-Year Rules (No Hard Limit)
+- There is **no 10-month or 1-year limit**: `--window-months` in `src/retrain.py` accepts any number (`0` = **All History** across multiple years). The Web UI supports `6 / 10 / 12 / 18 / All History (0)` plus **Custom Exact Months (`1–60`)**.
+- **Regime-shift tip**: When a new year resets pricing levels (e.g., `2026` vs `2025`), compare `--window-months 5` (recent year only) vs `10` vs `0` using `--eval-test data\test.csv` to pick the lowest RMSE.
+- **Render Free (`512 MiB` RAM) limit**: Locally you can train on years of data in `Full` mode; on Render Free use `Eco` mode with ~6–12 months (~30k–55k rows, tested at `347.2 MiB` peak).
 ### Option B: Retrain Directly in the Web UI (`Continuous Learning` Tab)
 1. Open the **Continuous Learning** tab (`http://127.0.0.1:8000` locally or your Render URL).
 2. **Step 1**: Upload your new labeled CSV (must include `posted_rate`) → click **Upload Actuals & Audit Errors** to inspect RMSE, MAE, Bias, and diagnostics before retraining.
