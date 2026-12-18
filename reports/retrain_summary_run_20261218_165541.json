@@ -1,0 +1,268 @@
+{
+  "window_info": {
+    "window_months": 10,
+    "cutoff_date": "2025-08-01",
+    "rows_before_trim": 72000,
+    "rows_kept": 38282,
+    "rows_dropped": 33718,
+    "kept_months": [
+      "2025-08",
+      "2025-09",
+      "2025-10",
+      "2026-01",
+      "2026-02",
+      "2026-03",
+      "2026-04",
+      "2026-05"
+    ],
+    "dropped_months": [
+      "2025-01",
+      "2025-02",
+      "2025-03",
+      "2025-04",
+      "2025-05",
+      "2025-06",
+      "2025-07"
+    ],
+    "date_range": [
+      "2025-08-01",
+      "2026-05-31"
+    ]
+  },
+  "champion_metrics": {
+    "run_id": "run_20261214_052633",
+    "clean_rmse": 130.95,
+    "clean_mae": 92.47,
+    "clean_r2": 0.99104
+  },
+  "challenger_metadata": {
+    "run_id": "run_20261218_165541",
+    "trained_at": "2026-12-18T16:55:41.912637+00:00",
+    "mode": "full",
+    "filter_outliers": true,
+    "model_types": [
+      "lgb",
+      "cat",
+      "xgb",
+      "mlp"
+    ],
+    "seeds": [
+      42,
+      1024
+    ],
+    "weights": {
+      "lgb": 0.35,
+      "cat": 0.35,
+      "xgb": 0.2,
+      "mlp": 0.1
+    },
+    "n_train_raw": 38282,
+    "n_train_fit": 37741,
+    "outliers_filtered": 541,
+    "weight_median": 31471.0,
+    "mi_median": 1.010685,
+    "duration_sec": 540.28,
+    "holdout_metrics": {
+      "cutoff_date": "2026-04-16",
+      "n_train_rows": 30621,
+      "n_val_rows": 7219,
+      "clean_rmse": 125.45602255123825,
+      "clean_mae": 88.41696970795816,
+      "clean_mape_pct": 3.6884078565667555,
+      "clean_r2": 0.9917804335734252,
+      "all_rmse": 705.7439879304536,
+      "all_mae": 144.40641637403175,
+      "per_model": {
+        "lgb": {
+          "clean_rmse": 125.42147766690837,
+          "clean_mae": 88.23160147038082,
+          "clean_r2": 0.9917849595399438
+        },
+        "cat": {
+          "clean_rmse": 126.60939099669034,
+          "clean_mae": 89.21115938805275,
+          "clean_r2": 0.9916286072046253
+        },
+        "xgb": {
+          "clean_rmse": 125.26125839098773,
+          "clean_mae": 88.16978956459602,
+          "clean_r2": 0.9918059346897481
+        },
+        "mlp": {
+          "clean_rmse": 128.8952260681177,
+          "clean_mae": 91.26525917958787,
+          "clean_r2": 0.991323600402705
+        }
+      }
+    },
+    "time_coefs": {
+      "t_year": 0.17737909559726403,
+      "daily_mi": 0.15120388275793653,
+      "mi_row_diff": 0.3132358951722822,
+      "qe_ramp_16": 0.08314762986118365,
+      "qe_ramp_10": -0.019236016259311893,
+      "qe_ramp_sq": -0.038961914908928974,
+      "qs_decay_5": -0.01627652341459002,
+      "dow_sin": -0.0009992910916546219,
+      "dow_cos": -0.003767001458297004,
+      "ann_sin1": -0.04485279991449799,
+      "ann_cos1": -0.007786885114043656
+    },
+    "feature_importance": {
+      "weight_clean": 4572.0,
+      "daily_mi": 4280.0,
+      "circuity": 3261.0,
+      "mid_lon": 3033.0,
+      "mid_lat": 3029.0,
+      "mi_row_diff": 2952.0,
+      "market_index_clean": 2669.0,
+      "abs_dlat": 2286.0,
+      "bearing_sin": 2045.0,
+      "bearing_cos": 2006.0,
+      "delivery_lon": 1684.0,
+      "pickup_lon": 1654.0,
+      "distance": 1636.0,
+      "abs_dlon": 1604.0,
+      "dlat": 1557.0
+    }
+  },
+  "promoted": true,
+  "can_rollback": true,
+  "test_eval": {
+    "overall": {
+      "n_rows": 1200,
+      "date_range": [
+        "2026-06-01",
+        "2026-06-30"
+      ],
+      "all_rmse": 545.85,
+      "all_mae": 121.34,
+      "all_mape_pct": 6.05,
+      "all_r2": 0.86754,
+      "mean_bias": -32.31,
+      "n_inliers": 1184,
+      "n_outliers": 16,
+      "clean_rmse": 117.91,
+      "clean_mae": 82.34,
+      "clean_mape_pct": 3.41,
+      "clean_r2": 0.99267,
+      "clean_bias": -44.38
+    },
+    "monthly": [
+      {
+        "month": "2026-06",
+        "count": 1184,
+        "rmse": 117.91,
+        "mae": 82.34,
+        "bias": -44.38,
+        "mean_actual": 2420.06,
+        "mean_pred": 2464.44
+      }
+    ],
+    "equipment_breakdown": [
+      {
+        "equipment": "Dry Van",
+        "count": 658,
+        "rmse": 113.96,
+        "mae": 80.39,
+        "bias": -45.41
+      },
+      {
+        "equipment": "Flatbed",
+        "count": 207,
+        "rmse": 117.57,
+        "mae": 82.97,
+        "bias": -42.85
+      },
+      {
+        "equipment": "Reefer",
+        "count": 319,
+        "rmse": 125.85,
+        "mae": 85.95,
+        "bias": -43.23
+      }
+    ],
+    "distance_breakdown": [
+      {
+        "bucket": "<300 mi",
+        "count": 102,
+        "rmse": 26.48,
+        "mae": 20.47,
+        "bias": -11.66
+      },
+      {
+        "bucket": "300-800 mi",
+        "count": 384,
+        "rmse": 55.02,
+        "mae": 43.32,
+        "bias": -19.4
+      },
+      {
+        "bucket": "800-1500 mi",
+        "count": 363,
+        "rmse": 97.82,
+        "mae": 78.86,
+        "bias": -37.4
+      },
+      {
+        "bucket": "1500+ mi",
+        "count": 335,
+        "rmse": 187.3,
+        "mae": 149.68,
+        "bias": -90.53
+      }
+    ],
+    "top_error_lanes": [
+      {
+        "lane": "Fresno -> Fort Wayne",
+        "count": 2,
+        "mae": 276.38,
+        "bias": -276.38
+      },
+      {
+        "lane": "Savannah -> Los Angeles",
+        "count": 2,
+        "mae": 268.67,
+        "bias": -268.67
+      },
+      {
+        "lane": "Bakersfield -> Lexington",
+        "count": 3,
+        "mae": 227.11,
+        "bias": -64.28
+      },
+      {
+        "lane": "Hartford -> Bakersfield",
+        "count": 2,
+        "mae": 201.68,
+        "bias": -201.68
+      },
+      {
+        "lane": "Philadelphia -> Little Rock",
+        "count": 2,
+        "mae": 199.61,
+        "bias": -199.61
+      },
+      {
+        "lane": "Lubbock -> Fort Wayne",
+        "count": 2,
+        "mae": 190.53,
+        "bias": 20.1
+      }
+    ],
+    "data_quality": {
+      "negative_weights": 0,
+      "missing_weights": 0,
+      "missing_market_index": 0,
+      "target_outliers": 16,
+      "unseen_cities": [],
+      "quote_signal_corr": 0.1582
+    },
+    "diagnostics": [
+      "Systematic temporal/market drift: model over-predicted clean loads by $44.38 on average.",
+      "Highest segment error in Reefer loads (MAE $85.95, bias $-43.23).",
+      "Data-quality anomalies repaired: 0 negative weights, 0 missing market_index rows, and 16 extreme label outliers flagged.",
+      "quote_signal trap check: Pearson r=+0.158 vs rate/mile in new batch (remains safely excluded)."
+    ]
+  }
+}
