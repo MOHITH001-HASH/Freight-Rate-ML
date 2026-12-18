@@ -45,15 +45,17 @@ Whenever you receive new labeled actuals (e.g., `nov_dec_actuals.csv` or `new_ye
 2. **Run the sliding-window retrain command**:
    ```powershell
    python src/retrain.py `
-     --actuals path\to\new_actuals.csv `
+     --actuals data\train.csv `
+     --eval-test data\test.csv `
      --window-months 10 `
      --mode full `
      --expert-name "Mohit" `
      --reasons "Seasonal Capacity Crunch" "Fuel Surcharge Shift" `
-     --notes "Added Nov-Dec actuals; rolling 10-month window automatically drops Jan-Feb."
+     --notes "Added 2026-01..2026-05 actuals and evaluated on 2026-06 test.csv."
    ```
    **What each flag means**:
-   - `--actuals`: Path to your new labeled CSV (`posted_rate` required).
+   - --actuals: Path to your new labeled CSV (posted_rate required; e.g., data\train.csv).
+   - --eval-test: *(Optional)* Path to a future labeled holdout CSV (e.g., data\test.csv) to score immediately after retraining.
    - `--window-months`: How many recent months to keep after merging old + new data (e.g., `10` drops the oldest 2 months when 2 new months arrive; `12` keeps 1 full year; `0` keeps all history).
    - `--mode`:
      - `full`: Trains 2 seeds × (`LightGBM + CatBoost + XGBoost + MLP`) — highest accuracy (~4.5 min).

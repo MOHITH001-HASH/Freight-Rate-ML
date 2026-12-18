@@ -1,11 +1,10 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import numpy as np
 import pandas as pd
 
 REFERENCE_DATE = pd.Timestamp("2025-01-01")
-QUARTER_ENDS = pd.to_datetime(["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"])
-QUARTER_STARTS = pd.to_datetime(["2025-01-01", "2025-04-01", "2025-07-01", "2025-10-01"])
+# Year-agnostic quarter boundaries computed dynamically via pandas PeriodIndex
 
 
 def haversine_miles(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
@@ -27,15 +26,13 @@ def bearing_sin_cos(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: 
 
 
 def compute_days_to_quarter_end(dates: pd.Series) -> np.ndarray:
-    diffs = np.column_stack([(qe - dates).dt.days.values for qe in QUARTER_ENDS])
-    diffs = np.where(diffs >= 0, diffs, 999)
-    return diffs.min(axis=1)
+    q_end = pd.PeriodIndex(dates, freq="Q").end_time.normalize()
+    return (q_end - dates.dt.normalize()).dt.days.values
 
 
 def compute_days_since_quarter_start(dates: pd.Series) -> np.ndarray:
-    diffs = np.column_stack([(dates - qs).dt.days.values for qs in QUARTER_STARTS])
-    diffs = np.where(diffs >= 0, diffs, 999)
-    return diffs.min(axis=1)
+    q_start = pd.PeriodIndex(dates, freq="Q").start_time.normalize()
+    return (dates.dt.normalize() - q_start).dt.days.values
 
 
 def clean_dataframe(

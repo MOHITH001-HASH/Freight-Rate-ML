@@ -76,6 +76,11 @@ def main() -> None:
         help="Free-text explanation of market or operational changes.",
     )
     parser.add_argument(
+        "--eval-test",
+        default=None,
+        help="Optional labeled test CSV (e.g. data/test.csv) to evaluate the retrained model on after training.",
+    )
+    parser.add_argument(
         "--no-auto-promote",
         action="store_true",
         help="Keep existing Champion bundle if Challenger RMSE regresses by >5%%.",
@@ -142,6 +147,21 @@ def main() -> None:
     print(f"      Champion RMSE : ${result['champion_metrics'].get('clean_rmse', 'N/A')}")
     print(f"      Challenger RMSE: ${hm.get('clean_rmse', 'N/A')} (R2={hm.get('clean_r2', 'N/A')})")
     print(f"      Promoted Live : {result['promoted']}")
+
+    if args.eval_test:
+        test_path = Path(args.eval_test).resolve()
+        if not test_path.is_file():
+            raise SystemExit(f"ERROR: Test CSV not found: {test_path}")
+        test_df = pd.read_csv(test_path)
+        new_bundle = load_bundle()
+        test_eval = audit_actuals_dataframe(new_bundle, test_df)
+        tov = test_eval["overall"]
+        print(
+            f"\n[Eval on {test_path.name}] Clean RMSE: ${tov['clean_rmse']:.2f} | "
+            f"Clean MAE: ${tov['clean_mae']:.2f} | MAPE: {tov['clean_mape_pct']:.2f}% | "
+            f"R2: {tov['clean_r2']:.5f} | Bias: ${tov['clean_bias']:+.2f}"
+        )
+        result["test_eval"] = test_eval
 
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     summary_out = REPORTS_DIR / f"retrain_summary_{meta['run_id']}.json"
