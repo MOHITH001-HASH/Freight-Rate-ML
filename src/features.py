@@ -4,7 +4,6 @@ import numpy as np
 import pandas as pd
 
 REFERENCE_DATE = pd.Timestamp("2025-01-01")
-# Year-agnostic quarter boundaries computed dynamically via pandas PeriodIndex
 
 
 def haversine_miles(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
@@ -25,14 +24,28 @@ def bearing_sin_cos(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: 
     return np.sin(angle), np.cos(angle)
 
 
+def _quarter_day_offsets(dates: pd.Series) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Compute (days_to_quarter_end, days_since_quarter_start) in O(U + N) by
+    computing PeriodIndex once per unique calendar date instead of per row.
+    """
+    norm = dates.dt.normalize()
+    codes, uniques = pd.factorize(norm, sort=False)
+    if len(uniques) == 0:
+        empty = np.empty(0, dtype=np.int32)
+        return empty, empty
+    q_idx = pd.PeriodIndex(uniques, freq="Q")
+    to_qe_u = (q_idx.end_time.normalize() - uniques).days.to_numpy(dtype=np.int32)
+    from_qs_u = (uniques - q_idx.start_time.normalize()).days.to_numpy(dtype=np.int32)
+    return to_qe_u[codes], from_qs_u[codes]
+
+
 def compute_days_to_quarter_end(dates: pd.Series) -> np.ndarray:
-    q_end = pd.PeriodIndex(dates, freq="Q").end_time.normalize()
-    return (q_end - dates.dt.normalize()).dt.days.values
+    return _quarter_day_offsets(dates)[0]
 
 
 def compute_days_since_quarter_start(dates: pd.Series) -> np.ndarray:
-    q_start = pd.PeriodIndex(dates, freq="Q").start_time.normalize()
-    return (dates.dt.normalize() - q_start).dt.days.values
+    return _quarter_day_offsets(dates)[1]
 
 
 def clean_dataframe(
@@ -42,33 +55,40 @@ def clean_dataframe(
     global_mi_median: float | None = None,
 ) -> pd.DataFrame:
     out = df.copy()
-    out["date"] = pd.to_datetime(out["date"])
+    if not pd.api.types.is_datetime64_any_dtype(out["date"]):
+        out["date"] = pd.to_datetime(out["date"])
 
     # Drop spoofed/regime-switching leakage feature if present
     if "quote_signal" in out.columns:
         out = out.drop(columns=["quote_signal"])
 
     # Clean negative weight sign-flip corruptions
-    out["weight_missing"] = out["weight"].isna().astype(np.float32)
-    out["weight_was_negative"] = (out["weight"] < 0).astype(np.float32)
-    out["weight_clean"] = out["weight"].abs()
+    w = out["weight"]
+    out["weight_missing"] = w.isna().astype(np.float32)
+    out["weight_was_negative"] = (w < 0).astype(np.float32)
+    w_abs = w.abs()
     if weight_median is not None:
-        out["weight_clean"] = out["weight_clean"].fillna(weight_median)
+        w_abs = w_abs.fillna(weight_median)
+    out["weight_clean"] = w_abs.astype(np.float32)
 
     # Clean market_index using same-day daily market mean
     if "market_index" in out.columns:
-        out["mi_missing"] = out["market_index"].isna().astype(np.float32)
+        mi = out["market_index"]
+        out["mi_missing"] = mi.isna().astype(np.float32)
         if daily_mi_map is None:
             daily_mi_map = out.groupby("date")["market_index"].mean()
-        out["daily_mi"] = out["date"].map(daily_mi_map)
+        dmi = out["date"].map(daily_mi_map)
         if global_mi_median is not None:
-            out["daily_mi"] = out["daily_mi"].fillna(global_mi_median)
-        out["market_index_clean"] = out["market_index"].fillna(out["daily_mi"])
+            dmi = dmi.fillna(global_mi_median)
+        mi_clean = mi.fillna(dmi)
         if global_mi_median is not None:
-            out["market_index_clean"] = out["market_index_clean"].fillna(global_mi_median)
+            mi_clean = mi_clean.fillna(global_mi_median)
+        out["daily_mi"] = dmi.astype(np.float32)
+        out["market_index_clean"] = mi_clean.astype(np.float32)
     else:
-        out["mi_missing"] = 0.0
-        out["daily_mi"] = out["date"].map(daily_mi_map) if daily_mi_map is not None else global_mi_median
+        out["mi_missing"] = np.float32(0.0)
+        dmi = out["date"].map(daily_mi_map) if daily_mi_map is not None else global_mi_median
+        out["daily_mi"] = np.asarray(dmi, dtype=np.float32)
         out["market_index_clean"] = out["daily_mi"]
 
     return out
@@ -76,91 +96,105 @@ def clean_dataframe(
 
 def build_features(df_clean: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Returns:
+    Returns float32 feature matrices (halves memory footprint during training/scoring):
       X_tree: Extrapolation-safe features for GBDTs (no raw doy/month that clamp after Oct 31).
       X_time: Linear/periodic temporal & market basis for linear trend + seasonal + quarter-end model.
     """
     dt = df_clean["date"]
-    t_days = (dt - REFERENCE_DATE).dt.days.astype(float).values
-    t_year = t_days / 365.0
+    t_days = (dt - REFERENCE_DATE).dt.days.to_numpy(dtype=np.float32)
+    t_year = t_days / np.float32(365.0)
 
-    days_to_qe = compute_days_to_quarter_end(dt).astype(float)
-    days_from_qs = compute_days_since_quarter_start(dt).astype(float)
+    days_to_qe_i, days_from_qs_i = _quarter_day_offsets(dt)
+    days_to_qe = days_to_qe_i.astype(np.float32)
+    days_from_qs = days_from_qs_i.astype(np.float32)
 
-    # Smooth quarter-end surge ramp (peaks in last ~16 days of Mar, Jun, Sep, Dec)
-    qe_ramp_16 = np.clip(1.0 - days_to_qe / 16.0, 0.0, 1.0)
-    qe_ramp_10 = np.clip(1.0 - days_to_qe / 10.0, 0.0, 1.0)
-    qs_decay_5 = np.clip(1.0 - days_from_qs / 5.0, 0.0, 1.0)
+    qe_ramp_16 = np.clip(1.0 - days_to_qe / 16.0, 0.0, 1.0).astype(np.float32)
+    qe_ramp_10 = np.clip(1.0 - days_to_qe / 10.0, 0.0, 1.0).astype(np.float32)
+    qs_decay_5 = np.clip(1.0 - days_from_qs / 5.0, 0.0, 1.0).astype(np.float32)
 
-    dist = df_clean["distance"].astype(float).values
-    hav = haversine_miles(
-        df_clean["pickup_lat"].values,
-        df_clean["pickup_lon"].values,
-        df_clean["delivery_lat"].values,
-        df_clean["delivery_lon"].values,
+    dist = df_clean["distance"].to_numpy(dtype=np.float32)
+    p_lat = df_clean["pickup_lat"].to_numpy(dtype=np.float32)
+    p_lon = df_clean["pickup_lon"].to_numpy(dtype=np.float32)
+    d_lat = df_clean["delivery_lat"].to_numpy(dtype=np.float32)
+    d_lon = df_clean["delivery_lon"].to_numpy(dtype=np.float32)
+
+    hav = haversine_miles(p_lat, p_lon, d_lat, d_lon).astype(np.float32)
+    bsin, bcos = bearing_sin_cos(p_lat, p_lon, d_lat, d_lon)
+    bsin = bsin.astype(np.float32)
+    bcos = bcos.astype(np.float32)
+
+    sqrt_dist = np.sqrt(dist)
+    w_clean = df_clean["weight_clean"].to_numpy(dtype=np.float32)
+    dlat = d_lat - p_lat
+    dlon = d_lon - p_lon
+    mi_clean = df_clean["market_index_clean"].to_numpy(dtype=np.float32)
+    daily_mi = df_clean["daily_mi"].to_numpy(dtype=np.float32)
+    mi_diff = mi_clean - daily_mi
+    dow = dt.dt.dayofweek.to_numpy(dtype=np.float32)
+    dow_ang = np.float32(2.0 * np.pi / 7.0) * dow
+    dow_sin = np.sin(dow_ang).astype(np.float32)
+    dow_cos = np.cos(dow_ang).astype(np.float32)
+    eq_arr = df_clean["equipment"].to_numpy()
+
+    X_tree = pd.DataFrame(
+        {
+            "distance": dist,
+            "log_distance": np.log(dist),
+            "sqrt_distance": sqrt_dist,
+            "inv_distance": 1.0 / dist,
+            "inv_sqrt_distance": 1.0 / sqrt_dist,
+            "haversine_dist": hav,
+            "circuity": dist / np.maximum(hav, 1.0),
+            "is_min_dist": (dist <= 70.1).astype(np.float32),
+            "weight_clean": w_clean,
+            "weight_klb": w_clean / np.float32(1000.0),
+            "weight_missing": df_clean["weight_missing"].to_numpy(dtype=np.float32),
+            "pickup_lat": p_lat,
+            "pickup_lon": p_lon,
+            "delivery_lat": d_lat,
+            "delivery_lon": d_lon,
+            "dlat": dlat,
+            "dlon": dlon,
+            "abs_dlat": np.abs(dlat),
+            "abs_dlon": np.abs(dlon),
+            "mid_lat": np.float32(0.5) * (p_lat + d_lat),
+            "mid_lon": np.float32(0.5) * (p_lon + d_lon),
+            "bearing_sin": bsin,
+            "bearing_cos": bcos,
+            "market_index_clean": mi_clean,
+            "daily_mi": daily_mi,
+            "mi_row_diff": mi_diff,
+            "mi_missing": df_clean["mi_missing"].to_numpy(dtype=np.float32),
+            "dow": dow,
+            "dow_sin": dow_sin,
+            "dow_cos": dow_cos,
+            "days_to_qe": np.minimum(days_to_qe, np.float32(30.0)),
+            "qe_ramp_16": qe_ramp_16,
+            "qe_ramp_10": qe_ramp_10,
+            "qs_decay_5": qs_decay_5,
+            "eq_Dry Van": (eq_arr == "Dry Van").astype(np.float32),
+            "eq_Flatbed": (eq_arr == "Flatbed").astype(np.float32),
+            "eq_Reefer": (eq_arr == "Reefer").astype(np.float32),
+        },
+        index=df_clean.index,
     )
-    bsin, bcos = bearing_sin_cos(
-        df_clean["pickup_lat"].values,
-        df_clean["pickup_lon"].values,
-        df_clean["delivery_lat"].values,
-        df_clean["delivery_lon"].values,
+
+    ann_ang = np.float32(2.0 * np.pi) * t_year
+    X_time = pd.DataFrame(
+        {
+            "t_year": t_year,
+            "daily_mi": daily_mi,
+            "mi_row_diff": mi_diff,
+            "qe_ramp_16": qe_ramp_16,
+            "qe_ramp_10": qe_ramp_10,
+            "qe_ramp_sq": qe_ramp_16 * qe_ramp_16,
+            "qs_decay_5": qs_decay_5,
+            "dow_sin": dow_sin,
+            "dow_cos": dow_cos,
+            "ann_sin1": np.sin(ann_ang).astype(np.float32),
+            "ann_cos1": np.cos(ann_ang).astype(np.float32),
+        },
+        index=df_clean.index,
     )
-
-    X_tree = pd.DataFrame(index=df_clean.index)
-    X_tree["distance"] = dist
-    X_tree["log_distance"] = np.log(dist)
-    X_tree["sqrt_distance"] = np.sqrt(dist)
-    X_tree["inv_distance"] = 1.0 / dist
-    X_tree["inv_sqrt_distance"] = 1.0 / np.sqrt(dist)
-    X_tree["haversine_dist"] = hav
-    X_tree["circuity"] = dist / np.maximum(hav, 1.0)
-    X_tree["is_min_dist"] = (dist <= 70.1).astype(np.float32)
-
-    X_tree["weight_clean"] = df_clean["weight_clean"].astype(float).values
-    X_tree["weight_klb"] = X_tree["weight_clean"] / 1000.0
-    X_tree["weight_missing"] = df_clean["weight_missing"].values
-
-    X_tree["pickup_lat"] = df_clean["pickup_lat"].values
-    X_tree["pickup_lon"] = df_clean["pickup_lon"].values
-    X_tree["delivery_lat"] = df_clean["delivery_lat"].values
-    X_tree["delivery_lon"] = df_clean["delivery_lon"].values
-    X_tree["dlat"] = X_tree["delivery_lat"] - X_tree["pickup_lat"]
-    X_tree["dlon"] = X_tree["delivery_lon"] - X_tree["pickup_lon"]
-    X_tree["abs_dlat"] = np.abs(X_tree["dlat"])
-    X_tree["abs_dlon"] = np.abs(X_tree["dlon"])
-    X_tree["mid_lat"] = 0.5 * (X_tree["pickup_lat"] + X_tree["delivery_lat"])
-    X_tree["mid_lon"] = 0.5 * (X_tree["pickup_lon"] + X_tree["delivery_lon"])
-    X_tree["bearing_sin"] = bsin
-    X_tree["bearing_cos"] = bcos
-
-    X_tree["market_index_clean"] = df_clean["market_index_clean"].values
-    X_tree["daily_mi"] = df_clean["daily_mi"].values
-    X_tree["mi_row_diff"] = X_tree["market_index_clean"] - X_tree["daily_mi"]
-    X_tree["mi_missing"] = df_clean["mi_missing"].values
-
-    X_tree["dow"] = dt.dt.dayofweek.values
-    X_tree["dow_sin"] = np.sin(2.0 * np.pi * X_tree["dow"] / 7.0)
-    X_tree["dow_cos"] = np.cos(2.0 * np.pi * X_tree["dow"] / 7.0)
-    X_tree["days_to_qe"] = np.minimum(days_to_qe, 30.0)
-    X_tree["qe_ramp_16"] = qe_ramp_16
-    X_tree["qe_ramp_10"] = qe_ramp_10
-    X_tree["qs_decay_5"] = qs_decay_5
-
-    for eq in ["Dry Van", "Flatbed", "Reefer"]:
-        X_tree[f"eq_{eq}"] = (df_clean["equipment"] == eq).astype(np.float32).values
-
-    # Linear temporal basis for trend + quarter-end + market extrapolation
-    X_time = pd.DataFrame(index=df_clean.index)
-    X_time["t_year"] = t_year
-    X_time["daily_mi"] = df_clean["daily_mi"].values
-    X_time["mi_row_diff"] = df_clean["market_index_clean"].values - df_clean["daily_mi"].values
-    X_time["qe_ramp_16"] = qe_ramp_16
-    X_time["qe_ramp_10"] = qe_ramp_10
-    X_time["qe_ramp_sq"] = qe_ramp_16 ** 2
-    X_time["qs_decay_5"] = qs_decay_5
-    X_time["dow_sin"] = X_tree["dow_sin"].values
-    X_time["dow_cos"] = X_tree["dow_cos"].values
-    X_time["ann_sin1"] = np.sin(2.0 * np.pi * t_year)
-    X_time["ann_cos1"] = np.cos(2.0 * np.pi * t_year)
 
     return X_tree, X_time

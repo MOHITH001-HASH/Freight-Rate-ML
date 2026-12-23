@@ -14,6 +14,32 @@ const TABS = [
   { id: 'batch', label: 'Batch & Scorer', icon: FileSpreadsheet },
 ]
 
+if (typeof window !== 'undefined' && !window.__freightFetchWrapped) {
+  window.__freightFetchWrapped = true
+  const origFetch = window.fetch.bind(window)
+  window.fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input?.url || ''
+    const isApi = url.startsWith('/api/')
+    const storedKey = isApi ? window.sessionStorage.getItem('freight_admin_key') : null
+    const buildHeaders = (extraKey) => {
+      const h = new Headers(init?.headers || (input instanceof Request ? input.headers : undefined))
+      if (extraKey) h.set('X-API-Key', extraKey)
+      return h
+    }
+    const reqInit = storedKey ? { ...init, headers: buildHeaders(storedKey) } : init
+    const res = await origFetch(input, reqInit)
+    if (isApi && res.status === 401) {
+      const entered = window.prompt('Admin API Key required for this operation (X-API-Key):')
+      if (entered && entered.trim()) {
+        const cleanKey = entered.trim()
+        window.sessionStorage.setItem('freight_admin_key', cleanKey)
+        return origFetch(input, { ...init, headers: buildHeaders(cleanKey) })
+      }
+    }
+    return res
+  }
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('quote')
   const [health, setHealth] = useState(null)

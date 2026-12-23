@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import gc
+import heapq
+import os
 import shutil
 import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -31,6 +34,10 @@ from model_service import BUNDLE_PATH, load_bundle, predict_dataframe, train_and
 from validate import get_inlier_mask
 
 
+_MASTER_SUMMARY_LOCK = threading.Lock()
+_MASTER_SUMMARY_CACHE: dict[str, Any] = {"sig": None, "summary": None}
+
+
 def ensure_master_dataset() -> Path:
     APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
     if not MASTER_CSV_PATH.is_file():
@@ -40,6 +47,12 @@ def ensure_master_dataset() -> Path:
 
 def get_master_summary() -> dict[str, Any]:
     path = ensure_master_dataset()
+    st = path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    with _MASTER_SUMMARY_LOCK:
+        if _MASTER_SUMMARY_CACHE["sig"] == sig and _MASTER_SUMMARY_CACHE["summary"] is not None:
+            return _MASTER_SUMMARY_CACHE["summary"]
+
     df = pd.read_csv(path, usecols=["date", "posted_rate"])
     df["date"] = pd.to_datetime(df["date"])
     df["ym"] = df["date"].dt.to_period("M").astype(str)
@@ -49,7 +62,7 @@ def get_master_summary() -> dict[str, Any]:
         .reset_index()
         .sort_values("ym")
     )
-    return {
+    summary = {
         "total_rows": int(len(df)),
         "start_date": df["date"].min().strftime("%Y-%m-%d"),
         "end_date": df["date"].max().strftime("%Y-%m-%d"),
@@ -62,6 +75,10 @@ def get_master_summary() -> dict[str, Any]:
             for _, r in monthly.iterrows()
         ],
     }
+    with _MASTER_SUMMARY_LOCK:
+        _MASTER_SUMMARY_CACHE["sig"] = sig
+        _MASTER_SUMMARY_CACHE["summary"] = summary
+    return summary
 
 
 def _enrich_coordinates_and_distance(df: pd.DataFrame, bundle: dict[str, Any]) -> pd.DataFrame:
@@ -184,18 +201,20 @@ def audit_actuals_dataframe(bundle: dict[str, Any], raw_df: pd.DataFrame) -> dic
         })
 
     clean_df["lane"] = clean_df["pickup"].astype(str) + " -> " + clean_df["delivery"].astype(str)
-    top_error_lanes = [
-        {
-            "lane": str(lane),
-            "count": int(len(g)),
-            "mae": round(float(g["abs_error"].mean()), 2),
-            "bias": round(float(g["error"].mean()), 2),
-        }
-        for lane, g in clean_df.groupby("lane")
-        if len(g) >= 2
-    ]
-    top_error_lanes.sort(key=lambda x: x["mae"], reverse=True)
-    top_error_lanes = top_error_lanes[:6]
+    top_error_lanes = heapq.nlargest(
+        6,
+        (
+            {
+                "lane": str(lane),
+                "count": int(len(g)),
+                "mae": round(float(g["abs_error"].mean()), 2),
+                "bias": round(float(g["error"].mean()), 2),
+            }
+            for lane, g in clean_df.groupby("lane")
+            if len(g) >= 2
+        ),
+        key=lambda x: x["mae"],
+    )
 
     train_cities = set(bundle.get("train_cities", []))
     new_cities = sorted((set(df["pickup"].astype(str)) | set(df["delivery"].astype(str))) - train_cities)
@@ -328,8 +347,13 @@ def retrain_with_sliding_window(
             shutil.copy2(BUNDLE_PATH, PREV_BUNDLE_PATH)
 
     trimmed_df, window_info = merge_and_slice_window(master_df, new_df, window_months)
-    # Persist updated rolling master dataset
-    trimmed_df.to_csv(master_path, index=False)
+    # Persist updated rolling master dataset atomically and invalidate summary cache
+    tmp_master = master_path.with_name(f"{master_path.name}.tmp")
+    trimmed_df.to_csv(tmp_master, index=False)
+    os.replace(tmp_master, master_path)
+    with _MASTER_SUMMARY_LOCK:
+        _MASTER_SUMMARY_CACHE["sig"] = None
+        _MASTER_SUMMARY_CACHE["summary"] = None
 
     # Evaluate old Champion on the last 30-60 days (or on new_df) before replacing
     dates_dt = pd.to_datetime(trimmed_df["date"])

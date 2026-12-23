@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,12 @@ DB_PATH = ROOT / "app_data" / "freight.db"
 
 def get_conn() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA busy_timeout=5000")
+    conn.execute("PRAGMA temp_store=MEMORY")
     return conn
 
 
@@ -78,6 +83,25 @@ def init_db() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS training_jobs (
+                job_id TEXT PRIMARY KEY,
+                job_type TEXT NOT NULL,
+                status TEXT NOT NULL,
+                progress INTEGER NOT NULL,
+                message TEXT NOT NULL,
+                result_json TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_runs_trained_at ON training_runs(trained_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_pred_created_at ON prediction_history(created_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_audits_created_at ON drift_audits(created_at DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_jobs_status ON training_jobs(status, updated_at DESC)")
         conn.commit()
 
 
@@ -296,3 +320,69 @@ def add_audit_supporting_docs(audit_id: str, docs: list[dict[str, Any]]) -> list
         )
         conn.commit()
     return merged
+
+
+def upsert_job(job: dict[str, Any]) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    created_at = job.get("created_at") or now_iso
+    result_val = job.get("result")
+    result_json = json.dumps(result_val) if result_val is not None else None
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO training_jobs (
+                job_id, job_type, status, progress, message,
+                result_json, error, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(job["job_id"]),
+                str(job.get("job_type", "train")),
+                str(job["status"]),
+                int(job.get("progress", 0)),
+                str(job.get("message", "")),
+                result_json,
+                job.get("error"),
+                created_at,
+                now_iso,
+            ),
+        )
+        conn.commit()
+
+
+def _row_to_job(row: sqlite3.Row) -> dict[str, Any]:
+    item = dict(row)
+    rj = item.pop("result_json", None)
+    item["result"] = json.loads(rj) if rj else None
+    return item
+
+
+def get_job(job_id: str) -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM training_jobs WHERE job_id = ?", (job_id,)).fetchone()
+    return _row_to_job(row) if row is not None else None
+
+
+def get_active_job() -> dict[str, Any] | None:
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT * FROM training_jobs WHERE status IN ('queued', 'running') ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+    return _row_to_job(row) if row is not None else None
+
+
+def mark_stale_jobs_interrupted() -> int:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        cur = conn.execute(
+            """
+            UPDATE training_jobs
+            SET status = 'interrupted',
+                error = 'Server restarted before training job completed.',
+                updated_at = ?
+            WHERE status IN ('queued', 'running')
+            """,
+            (now_iso,),
+        )
+        conn.commit()
+        return cur.rowcount

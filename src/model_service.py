@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import json
 import gc
+import json
+import os
 import time
 import warnings
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,8 +30,11 @@ import sys
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from features import build_features, clean_dataframe, haversine_miles
+from features import REFERENCE_DATE, bearing_sin_cos, build_features, clean_dataframe, haversine_miles
 from validate import TIME_COLS, fit_hybrid_model, get_inlier_mask, predict_hybrid
+
+_REF_DATE: date = REFERENCE_DATE.date()
+_Q_END_MD = ((3, 31), (6, 30), (9, 30), (12, 31))
 
 warnings.filterwarnings("ignore")
 
@@ -52,19 +56,67 @@ def _build_city_coords(train_raw: pd.DataFrame, val_raw: pd.DataFrame | None = N
     return city_coords, train_cities, unseen_val_cities
 
 
-def _estimate_daily_mi(date_ts: pd.Timestamp, daily_mi_dict: dict[str, float], global_mi_median: float) -> float:
-    key = date_ts.strftime("%Y-%m-%d")
+def _atomic_joblib_dump(bundle: dict[str, Any], dest: Path) -> None:
+    """Persist bundle without transient runtime caches using atomic temp-file swap."""
+    payload = {k: v for k, v in bundle.items() if k != "_rt"}
+    tmp_path = dest.with_name(f"{dest.name}.tmp")
+    joblib.dump(payload, tmp_path, compress=3)
+    os.replace(tmp_path, dest)
+
+
+def _attach_runtime_cache(bundle: dict[str, Any]) -> dict[str, Any]:
+    """Attach O(1) lookup caches (dmi_series, 7-slot dow fallback, unseen city set)."""
+    if "_rt" in bundle:
+        return bundle
+    daily_mi_dict: dict[str, float] = bundle.get("daily_mi_dict", {})
+    mi_median = float(bundle["metadata"]["mi_median"])
+    dmi_series = pd.Series(
+        {pd.Timestamp(k): float(v) for k, v in daily_mi_dict.items()},
+        dtype=np.float32,
+    )
+    dow_buckets: list[list[float]] = [[] for _ in range(7)]
+    for k in sorted(daily_mi_dict.keys())[-28:]:
+        dow_buckets[date.fromisoformat(k).weekday()].append(float(daily_mi_dict[k]))
+    dow_fallback = [
+        float(np.mean(b)) if b else mi_median
+        for b in dow_buckets
+    ]
+    bundle["_rt"] = {
+        "dmi_series": dmi_series,
+        "dow_fallback": dow_fallback,
+        "unseen_set": set(bundle.get("unseen_val_cities", [])),
+    }
+    return bundle
+
+
+def _estimate_daily_mi(
+    date_ts: pd.Timestamp | date | str,
+    daily_mi_dict: dict[str, float],
+    global_mi_median: float,
+    rt: dict[str, Any] | None = None,
+) -> float:
+    if isinstance(date_ts, str):
+        key = date_ts[:10]
+        dow = date.fromisoformat(key).weekday()
+    elif isinstance(date_ts, pd.Timestamp):
+        key = date_ts.strftime("%Y-%m-%d")
+        dow = int(date_ts.dayofweek)
+    else:
+        key = date_ts.isoformat()
+        dow = date_ts.weekday()
+
     if key in daily_mi_dict:
         return float(daily_mi_dict[key])
-    # Fallback: match same day-of-week average in last 28 days of known daily_mi
+    if rt is not None and "dow_fallback" in rt:
+        return float(rt["dow_fallback"][dow])
+
     known_dates = sorted(daily_mi_dict.keys())
     if not known_dates:
         return global_mi_median
-    target_dow = date_ts.dayofweek
     recent_same_dow = [
         daily_mi_dict[d]
         for d in known_dates[-28:]
-        if pd.Timestamp(d).dayofweek == target_dow
+        if date.fromisoformat(d).weekday() == dow
     ]
     if recent_same_dow:
         return float(np.mean(recent_same_dow))
@@ -254,7 +306,7 @@ def train_and_save_bundle(
     }
 
     notify(95, "Persisting model bundle to disk...")
-    joblib.dump(bundle, BUNDLE_PATH, compress=3)
+    _atomic_joblib_dump(bundle, BUNDLE_PATH)
     notify(100, f"Training complete in {duration_sec}s ({run_id}).")
     return metadata
 
@@ -262,7 +314,7 @@ def train_and_save_bundle(
 def load_bundle() -> dict[str, Any]:
     if not BUNDLE_PATH.is_file():
         raise FileNotFoundError(f"Model bundle not found at {BUNDLE_PATH}. Run training first.")
-    return joblib.load(BUNDLE_PATH)
+    return _attach_runtime_cache(joblib.load(BUNDLE_PATH))
 
 
 def predict_dataframe(
@@ -300,23 +352,24 @@ def predict_dataframe(
         else:
             work["distance"] = work["distance"].fillna(pd.Series(est, index=work.index))
 
-    # Build daily_mi map merging uploaded dates + bundle dates
-    combined_dmi = dict(daily_mi_dict)
+    # Reuse prebuilt bundle daily_mi Series; only materialize overridden or unseen dates
+    rt = _attach_runtime_cache(bundle)["_rt"]
+    dmi_series: pd.Series = rt["dmi_series"]
+    extra_dmi: dict[pd.Timestamp, float] = {}
     if "market_index" in work.columns:
         df_dmi = work.groupby("date")["market_index"].mean()
         for dt_val, mi_val in df_dmi.items():
             if pd.notna(mi_val):
-                combined_dmi[dt_val.strftime("%Y-%m-%d")] = float(mi_val)
+                extra_dmi[pd.Timestamp(dt_val)] = float(mi_val)
 
-    # Fill any future/unseen dates via _estimate_daily_mi
-    date_keys = work["date"].dt.strftime("%Y-%m-%d").unique()
-    for dk in date_keys:
-        if dk not in combined_dmi:
-            combined_dmi[dk] = _estimate_daily_mi(pd.Timestamp(dk), daily_mi_dict, mi_median)
+    for dt_val in work["date"].unique():
+        ts_val = pd.Timestamp(dt_val)
+        dk = ts_val.strftime("%Y-%m-%d")
+        if dk not in daily_mi_dict and ts_val not in extra_dmi:
+            extra_dmi[ts_val] = _estimate_daily_mi(dk, daily_mi_dict, mi_median, rt=rt)
 
-    dmi_series = pd.Series(
-        {pd.Timestamp(k): v for k, v in combined_dmi.items()}
-    )
+    if extra_dmi:
+        dmi_series = pd.Series(extra_dmi, dtype=np.float32).combine_first(dmi_series)
     cleaned = clean_dataframe(work, dmi_series, weight_median, mi_median)
     X_tree, X_time = build_features(cleaned)
     distances = cleaned["distance"].values
@@ -361,12 +414,257 @@ def predict_dataframe(
     return result
 
 
+def predict_fast_rows(
+    bundle: dict[str, Any],
+    rows: list[dict[str, Any]],
+    include_breakdown: bool = False,
+) -> dict[str, Any]:
+    """
+    Zero-DataFrame NumPy inference path for single quotes and 1-120 day forecasts.
+    Eliminates per-request pandas object construction and Timestamp indexing overhead.
+    """
+    n = len(rows)
+    if n == 0:
+        raise ValueError("predict_fast_rows requires at least one row")
+
+    meta = bundle["metadata"]
+    rt = _attach_runtime_cache(bundle)["_rt"]
+    city_coords: dict[str, tuple[float, float]] = bundle["city_coords"]
+    daily_mi_dict: dict[str, float] = bundle["daily_mi_dict"]
+    weight_median = float(meta["weight_median"])
+    mi_median = float(meta["mi_median"])
+    weights: dict[str, float] = meta["weights"]
+
+    p_lat = np.empty(n, dtype=np.float32)
+    p_lon = np.empty(n, dtype=np.float32)
+    d_lat = np.empty(n, dtype=np.float32)
+    d_lon = np.empty(n, dtype=np.float32)
+    dist = np.empty(n, dtype=np.float32)
+    raw_dist_supplied = np.empty(n, dtype=np.float32)
+    need_dist_est = np.zeros(n, dtype=bool)
+    raw_w = np.empty(n, dtype=np.float64)
+    raw_mi = np.empty(n, dtype=np.float64)
+    mi_explicit_nan = np.zeros(n, dtype=np.float32)
+    t_days = np.empty(n, dtype=np.float32)
+    dow = np.empty(n, dtype=np.float32)
+    days_to_qe = np.empty(n, dtype=np.float32)
+    days_from_qs = np.empty(n, dtype=np.float32)
+    eq_dry = np.zeros(n, dtype=np.float32)
+    eq_flat = np.zeros(n, dtype=np.float32)
+    eq_reef = np.zeros(n, dtype=np.float32)
+
+    date_keys: list[str] = []
+    date_mi_sums: dict[str, list[float]] = {}
+
+    for i, r in enumerate(rows):
+        if "pickup_lat" in r and r["pickup_lat"] is not None:
+            p_lat[i] = float(r["pickup_lat"])
+            p_lon[i] = float(r["pickup_lon"])
+        else:
+            p_lat[i], p_lon[i] = city_coords[str(r["pickup"])]
+
+        if "delivery_lat" in r and r["delivery_lat"] is not None:
+            d_lat[i] = float(r["delivery_lat"])
+            d_lon[i] = float(r["delivery_lon"])
+        else:
+            d_lat[i], d_lon[i] = city_coords[str(r["delivery"])]
+
+        dv = r.get("distance")
+        if dv is None or (isinstance(dv, float) and np.isnan(dv)):
+            need_dist_est[i] = True
+            raw_dist_supplied[i] = 0.0
+        else:
+            raw_dist_supplied[i] = float(dv)
+
+        wv = r.get("weight")
+        raw_w[i] = np.nan if wv is None else float(wv)
+
+        dk = str(r["date"])[:10]
+        date_keys.append(dk)
+        mv = r.get("market_index")
+        if mv is None:
+            raw_mi[i] = np.nan
+            explicit_mi_nan = False
+        elif isinstance(mv, float) and np.isnan(mv):
+            raw_mi[i] = np.nan
+            explicit_mi_nan = True
+        else:
+            mv_f = float(mv)
+            raw_mi[i] = mv_f
+            explicit_mi_nan = False
+            date_mi_sums.setdefault(dk, []).append(mv_f)
+        if explicit_mi_nan:
+            mi_explicit_nan[i] = 1.0
+
+        dt = date.fromisoformat(dk)
+        t_days[i] = float((dt - _REF_DATE).days)
+        dow[i] = float(dt.weekday())
+        q = (dt.month - 1) // 3
+        q_start = date(dt.year, q * 3 + 1, 1)
+        qe_m, qe_d = _Q_END_MD[q]
+        q_end = date(dt.year, qe_m, qe_d)
+        days_to_qe[i] = float((q_end - dt).days)
+        days_from_qs[i] = float((dt - q_start).days)
+
+        eq = r.get("equipment")
+        if eq == "Dry Van":
+            eq_dry[i] = 1.0
+        elif eq == "Flatbed":
+            eq_flat[i] = 1.0
+        elif eq == "Reefer":
+            eq_reef[i] = 1.0
+
+    hav = haversine_miles(p_lat, p_lon, d_lat, d_lon).astype(np.float32)
+    if need_dist_est.any():
+        est_dist = np.maximum(np.round(hav * np.float32(1.1822), 1), np.float32(70.0))
+        dist = np.where(need_dist_est, est_dist, raw_dist_supplied).astype(np.float32)
+    else:
+        dist = raw_dist_supplied.astype(np.float32)
+
+    daily_mi = np.empty(n, dtype=np.float32)
+    resolved_dmi: dict[str, float] = {}
+    for i, dk in enumerate(date_keys):
+        if dk not in resolved_dmi:
+            if dk in date_mi_sums:
+                resolved_dmi[dk] = float(np.mean(date_mi_sums[dk]))
+            else:
+                resolved_dmi[dk] = _estimate_daily_mi(dk, daily_mi_dict, mi_median, rt=rt)
+        daily_mi[i] = np.float32(resolved_dmi[dk])
+
+    w_neg = (raw_w < 0).astype(np.int8)
+    w_miss = (np.isnan(raw_w) | (raw_w == 0)).astype(np.float32)
+    w_abs = np.abs(raw_w)
+    w_clean = np.where(np.isnan(w_abs) | (w_abs == 0), weight_median, w_abs).astype(np.float32)
+
+    mi_miss = mi_explicit_nan
+    mi_clean = np.where(np.isnan(raw_mi), daily_mi, raw_mi).astype(np.float32)
+    mi_diff = (mi_clean - daily_mi).astype(np.float32)
+
+    t_year = (t_days / np.float32(365.0)).astype(np.float32)
+    qe_ramp_16 = np.clip(1.0 - days_to_qe / 16.0, 0.0, 1.0).astype(np.float32)
+    qe_ramp_10 = np.clip(1.0 - days_to_qe / 10.0, 0.0, 1.0).astype(np.float32)
+    qs_decay_5 = np.clip(1.0 - days_from_qs / 5.0, 0.0, 1.0).astype(np.float32)
+
+    bsin, bcos = bearing_sin_cos(p_lat, p_lon, d_lat, d_lon)
+    bsin = bsin.astype(np.float32)
+    bcos = bcos.astype(np.float32)
+
+    sqrt_dist = np.sqrt(dist).astype(np.float32)
+    dlat = (d_lat - p_lat).astype(np.float32)
+    dlon = (d_lon - p_lon).astype(np.float32)
+    dow_ang = (np.float32(2.0 * np.pi / 7.0) * dow).astype(np.float32)
+    dow_sin = np.sin(dow_ang).astype(np.float32)
+    dow_cos = np.cos(dow_ang).astype(np.float32)
+
+    X_tree = np.column_stack([
+        dist,
+        np.log(dist).astype(np.float32),
+        sqrt_dist,
+        (np.float32(1.0) / dist).astype(np.float32),
+        (np.float32(1.0) / sqrt_dist).astype(np.float32),
+        hav,
+        (dist / np.maximum(hav, np.float32(1.0))).astype(np.float32),
+        (dist <= 70.1).astype(np.float32),
+        w_clean,
+        (w_clean / np.float32(1000.0)).astype(np.float32),
+        w_miss,
+        p_lat,
+        p_lon,
+        d_lat,
+        d_lon,
+        dlat,
+        dlon,
+        np.abs(dlat).astype(np.float32),
+        np.abs(dlon).astype(np.float32),
+        (np.float32(0.5) * (p_lat + d_lat)).astype(np.float32),
+        (np.float32(0.5) * (p_lon + d_lon)).astype(np.float32),
+        bsin,
+        bcos,
+        mi_clean,
+        daily_mi,
+        mi_diff,
+        mi_miss,
+        dow,
+        dow_sin,
+        dow_cos,
+        np.minimum(days_to_qe, np.float32(30.0)).astype(np.float32),
+        qe_ramp_16,
+        qe_ramp_10,
+        qs_decay_5,
+        eq_dry,
+        eq_flat,
+        eq_reef,
+    ])
+
+    ann_ang = (np.float32(2.0 * np.pi) * t_year).astype(np.float32)
+    X_time = np.column_stack([
+        t_year,
+        daily_mi,
+        mi_diff,
+        qe_ramp_16,
+        qe_ramp_10,
+        (qe_ramp_16 * qe_ramp_16).astype(np.float32),
+        qs_decay_5,
+        dow_sin,
+        dow_cos,
+        np.sin(ann_ang).astype(np.float32),
+        np.cos(ann_ang).astype(np.float32),
+    ])
+
+    dist_f64 = dist.astype(np.float64)
+    total_pred = np.zeros(n, dtype=np.float64)
+    per_model_preds: dict[str, np.ndarray] = {}
+    time_rpm_accum = np.zeros(n, dtype=np.float64)
+    spatial_rpm_accum = np.zeros(n, dtype=np.float64)
+
+    for mt, w in weights.items():
+        entries = bundle["models"][mt]
+        m_pred = np.zeros(n, dtype=np.float64)
+        m_time_rpm = np.zeros(n, dtype=np.float64)
+        m_spatial_rpm = np.zeros(n, dtype=np.float64)
+        inv_k = 1.0 / len(entries)
+        for entry in entries:
+            t_rpm = entry["time_pipe"].predict(X_time)
+            s_rpm = entry["base_model"].predict(X_tree)
+            m_time_rpm += t_rpm * inv_k
+            m_spatial_rpm += s_rpm * inv_k
+            m_pred += np.maximum((t_rpm + s_rpm) * dist_f64, 1.0) * inv_k
+        per_model_preds[mt] = m_pred
+        total_pred += w * m_pred
+        time_rpm_accum += w * m_time_rpm
+        spatial_rpm_accum += w * m_spatial_rpm
+
+    result: dict[str, Any] = {
+        "predicted_rate": np.round(total_pred, 2),
+        "rate_per_mile": np.round(total_pred / dist_f64, 4),
+        "distance": dist_f64,
+        "cleaned_weight": w_clean.astype(np.float64),
+        "effective_market_index": mi_clean.astype(np.float64),
+        "weight_was_negative": w_neg,
+        "weight_missing": w_miss,
+        "temporal_component_rpm": np.round(time_rpm_accum, 4),
+        "spatial_load_component_rpm": np.round(spatial_rpm_accum, 4),
+    }
+    if include_breakdown:
+        result["per_model_preds"] = {k: np.round(v, 2) for k, v in per_model_preds.items()}
+    return result
+
+
 def compute_eda_payload() -> dict[str, Any]:
-    train = pd.read_csv(DATA_DIR / "train_test.csv")
-    val = pd.read_csv(DATA_DIR / "validation.csv")
+    tr_cols = [
+        "load_id", "date", "pickup", "delivery",
+        "distance", "weight", "equipment",
+        "market_index", "quote_signal", "posted_rate",
+    ]
+    va_cols = [
+        "date", "pickup", "delivery",
+        "weight", "equipment", "market_index", "quote_signal",
+    ]
+    train = pd.read_csv(DATA_DIR / "train_test.csv", usecols=tr_cols)
+    val = pd.read_csv(DATA_DIR / "validation.csv", usecols=va_cols)
     train["date"] = pd.to_datetime(train["date"])
     val["date"] = pd.to_datetime(val["date"])
-    train["rpm"] = train["posted_rate"] / train["distance"]
+    train["rpm"] = (train["posted_rate"] / train["distance"]).astype(np.float32)
 
     in_mask = get_inlier_mask(train)
     clean_tr = train[in_mask].copy()
@@ -423,7 +721,7 @@ def compute_eda_payload() -> dict[str, Any]:
     train_cities = set(train["pickup"]) | set(train["delivery"])
     val_cities = set(val["pickup"]) | set(val["delivery"])
 
-    return {
+    payload = {
         "data_quality": {
             "train_rows": int(len(train)),
             "val_rows": int(len(val)),
@@ -446,3 +744,6 @@ def compute_eda_payload() -> dict[str, Any]:
         "daily_series": daily_series,
         "cv_metrics": cv_metrics,
     }
+    del train, val, clean_tr, in_mask
+    gc.collect()
+    return payload
