@@ -135,3 +135,22 @@ docker run -p 8000:8000 freight-rate-ml
 | Hybrid Ridge + LightGBM | $94.81 | $45.26 | $45.22 | $31.22 | 0.99892 | $55.33 |
 | Hybrid Ridge + CatBoost | $85.96 | $44.21 | $45.44 | $31.50 | 0.99891 | $53.58 |
 | **Hybrid Ensemble (35/35/20/10)** | **$87.72** | **$44.41** | **$45.14** | **$31.24** | **0.99892** | **$53.63** |
+
+---
+
+## Production Limits & 10-Point System Audit (Current Deployment)
+
+Measured on the current codebase (`backend/main.py`, `backend/db.py`, `src/model_service.py`, `Dockerfile`, `render.yaml`) deployed on **Render Free (`512 MiB` RAM, `0.1 vCPU`, single container, ephemeral disk)**:
+
+| # | Area | Current Measured / Architectural Limit | Current Bottleneck / Gap |
+|---|---|---|---|
+| 1 | **How Features Work** | 1-row `/api/predict` measured at `243.5 ms` locally (`12,000`-row batch `0.31 s`); `eco` retrain `22.26 s` (`347.2 MiB` peak); `full` retrain `279.91 s` (local only). | Rebuilds `pd.DataFrame` + `daily_mi` `pd.Series` on every single-row request; `fast`/`full` training exceeds `512 MiB` RAM on Render Free. |
+| 2 | **Where Data Is Stored** | SQLite `app_data/freight.db` + CSVs (`train_test.csv` `5.69 MB`, `train.csv` `2.90 MB`, `validation.csv` `1.33 MB`) + `ensemble_bundle.joblib` (`6.7 MB`). | Render Free filesystem is **ephemeral** (runtime uploads, SQLite rows, and retrained bundles reset on 15-min idle sleep or redeploy unless exported/pushed to Git). |
+| 3 | **1,000 Users at Once** | Comfortably supports **~5–15 concurrent active users** on Render Free (`~1–3` single quotes/sec on `0.1 vCPU`); 1,000 simultaneous users will queue/time out. | Single Uvicorn worker, no prediction/chart response cache (every initial page load re-runs the 31-day December trajectory), and blocking `score.py` subprocess. |
+| 4 | **Security Holes** | Open demo posture (0 auth gates, unlimited upload size). | No auth/API key on `/api/train`, `/api/cl/*`, or `DELETE`; `CORS allow_origins=["*"]`; `await file.read()` has no byte cap (OOM risk); no rate limiting or strict `audit_id` regex check. |
+| 5 | **Server Crash → Recovery** | Committed `ensemble_bundle.joblib` (`6.7 MB`) + `ensemble_bundle.prev.joblib` auto-reload on boot; if missing, auto-trains `eco`. | `_STATE["jobs"]` is in-memory only (active job status lost on crash); `master_labeled_data.csv` overwrites directly without atomic temp-file swap. |
+| 6 | **Scalable Database Design** | Single-file SQLite (`3` tables: `training_runs`, `prediction_history`, `drift_audits`), fine up to ~100k local rows. | Opens fresh `sqlite3.connect` per call without `WAL` mode, `busy_timeout`, or secondary indexes; cannot share writes across multiple web replicas. |
+| 7 | **Authentication + Security** | Publicly accessible endpoints; safe filename stripping (`Path(name).name`) on expert doc downloads. | Lacks Admin/Operator token auth, security headers (`X-Content-Type-Options`, `X-Frame-Options`), upload extension/size enforcement, and request throttling. |
+| 8 | **APIs + Backend Architecture** | Clean REST API (`FastAPI` + Pydantic), non-blocking `async def` training status polling (`2–28 ms`), single-job training lock (`409`). | In-process `threading.Thread` training shares CPU/RAM with web serving; `/api/predict/score-validation` lacks a single-flight lock; `607.7 KB` JS bundle served uncompressed without GZip. |
+| 9 | **Deployment + Cloud Infra** | **Render Free**: `213.1 MiB` idle RAM, `347.2 MiB` peak `eco` retrain RAM (`<512 MiB` cap), `~50 s` cold start after 15-min idle sleep. | Hard `512 MiB` RAM ceiling, `0.1 vCPU` CPU throttling, no persistent disk, no external Redis/Postgres worker tier. |
+| 10 | **Scalability + System Design** | Single-node modular monolith suited for single-user/small-team demos (`<= ~55k` rows for in-cloud `eco` retraining). | Inference, training, batch scoring, and static UI share one process; horizontal scaling requires external DB/object storage + separate worker queue. |
